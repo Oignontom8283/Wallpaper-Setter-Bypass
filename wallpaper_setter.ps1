@@ -133,6 +133,40 @@ public static class WallpaperCOM {
     }
 }
 
+// Display enumeration — used only to label monitors in the GUI
+public static class DisplayDevices {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]  public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool EnumDisplayDevices(string device, uint index,
+                                                  ref DISPLAY_DEVICE dd, uint flags);
+
+    private const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
+
+    // Returns the PnP instance IDs (e.g. DISPLAY\ABC1234\5&1a2b&0&UID4352) of the
+    // monitors attached to a display adapter such as \\.\DISPLAY1.
+    public static string[] GetMonitorInstanceIds(string adapter) {
+        var ids = new System.Collections.Generic.List<string>();
+        var dd = new DISPLAY_DEVICE();
+        dd.cb = Marshal.SizeOf(dd);
+        for (uint i = 0; EnumDisplayDevices(adapter, i, ref dd, EDD_GET_DEVICE_INTERFACE_NAME); i++) {
+            // \\?\DISPLAY#ABC1234#5&1a2b&0&UID4352#{guid} -> DISPLAY\ABC1234\5&1a2b&0&UID4352
+            string[] parts = dd.DeviceID.Split('#');
+            if (parts.Length >= 3) { ids.Add("DISPLAY\\" + parts[1] + "\\" + parts[2]); }
+            dd.cb = Marshal.SizeOf(dd);
+        }
+        return ids.ToArray();
+    }
+}
+
 // SPI-only helper — used exclusively by the SPI method
 public static class WallpaperSPI {
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -181,11 +215,12 @@ function Get-MonitorList {
     $screens = [System.Windows.Forms.Screen]::AllScreens
     $result  = @()
 
+    # Monitor model names, keyed by PnP instance ID (WMI suffixes it with "_0")
     $nameMap = @{}
     try {
-        foreach ($wm in (Get-WmiObject -Namespace root\wmi -Class WmiMonitorID -EA Stop | Where-Object Active)) {
-            $n = -join ($wm.UserFriendlyName | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ })
-            if ($n) { $nameMap[($wm.InstanceName -split '\\')[1]] = $n.Trim() }
+        foreach ($wm in (Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -EA Stop | Where-Object Active)) {
+            $n = (-join ($wm.UserFriendlyName | Where-Object { $_ } | ForEach-Object { [char]$_ })).Trim()
+            if ($n) { $nameMap[$wm.InstanceName -replace '_\d+$', ''] = $n }
         }
     } catch {}
 
@@ -193,8 +228,10 @@ function Get-MonitorList {
         $s    = $screens[$i]
         $dev  = $s.DeviceName -replace '\\\\.\\',''
         $label= if ($s.Primary) { "$dev (Primary)" } else { "$dev (Monitor $($i+1))" }
-        foreach ($k in $nameMap.Keys) {
-            if ($dev -like "*$k*" -or $k -like "*$dev*") { $label += " — $($nameMap[$k])"; break }
+        if ($nameMap.Count) {
+            foreach ($id in [DisplayDevices]::GetMonitorInstanceIds($s.DeviceName)) {
+                if ($nameMap.ContainsKey($id)) { $label += " — $($nameMap[$id])"; break }
+            }
         }
         $result += [PSCustomObject]@{ Index=$i; Name=$label; IsPrimary=$s.Primary; Screen=$s }
     }
