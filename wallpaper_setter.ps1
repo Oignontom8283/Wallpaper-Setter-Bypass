@@ -236,15 +236,50 @@ function Resolve-TargetScreen {
     }
 }
 
-# Helper: read current desktop background color via COM
-# Returns System.Drawing.Color; falls back to Black if COM unavailable
+# ── Background colors ─────────────────────────────────────────────────────────
+# Named colors offered by -BgColor and the GUI; any other color is passed as "Custom:#RRGGBB".
+$NamedBgColors = [ordered]@{
+    'Black'      = [System.Drawing.Color]::FromArgb(  0,   0,   0)
+    'White'      = [System.Drawing.Color]::FromArgb(255, 255, 255)
+    'Gray'       = [System.Drawing.Color]::FromArgb(128, 128, 128)
+    'Dark Gray'  = [System.Drawing.Color]::FromArgb( 64,  64,  64)
+    'Navy'       = [System.Drawing.Color]::FromArgb(  0,   0, 128)
+    'Dark Green' = [System.Drawing.Color]::FromArgb(  0, 128,   0)
+    'Maroon'     = [System.Drawing.Color]::FromArgb(128,   0,   0)
+}
+$CustomColorChoice = 'Custom…'
+
+# Win32 COLORREF layout: 0x00BBGGRR
+function ConvertTo-ColorRef {
+    param([System.Drawing.Color]$Color)
+    return [uint32](([uint32]$Color.B -shl 16) -bor ([uint32]$Color.G -shl 8) -bor $Color.R)
+}
+
+function ConvertFrom-ColorRef {
+    param([uint32]$ColorRef)
+    return [System.Drawing.Color]::FromArgb($ColorRef -band 0xFF, ($ColorRef -shr 8) -band 0xFF, ($ColorRef -shr 16) -band 0xFF)
+}
+
+function ConvertTo-CustomColorValue {
+    param([System.Drawing.Color]$Color)
+    return 'Custom:#{0:X2}{1:X2}{2:X2}' -f $Color.R, $Color.G, $Color.B
+}
+
+# Turns a -BgColor value (named color or "Custom:#RRGGBB") into a COLORREF; unknown values give black.
+function Resolve-BgColor {
+    param([string]$Value)
+    if ($Value -match '^Custom:#([0-9A-Fa-f]{6})$') {
+        $rgb = [Convert]::ToInt32($Matches[1], 16)
+        return ConvertTo-ColorRef ([System.Drawing.Color]::FromArgb(($rgb -shr 16) -band 0xFF, ($rgb -shr 8) -band 0xFF, $rgb -band 0xFF))
+    }
+    if ($NamedBgColors.Contains($Value)) { return ConvertTo-ColorRef $NamedBgColors[$Value] }
+    return [uint32]0
+}
+
+# Current desktop background color via COM; black if COM is unavailable
 function Get-DesktopBgColor {
     try {
-        $colorRef = [WallpaperCOM]::GetBackgroundColor()   # 0x00BBGGRR
-        $b = ($colorRef -shr 16) -band 0xFF
-        $g = ($colorRef -shr  8) -band 0xFF
-        $r =  $colorRef          -band 0xFF
-        return [System.Drawing.Color]::FromArgb($r, $g, $b)
+        return ConvertFrom-ColorRef ([WallpaperCOM]::GetBackgroundColor())
     } catch {
         return [System.Drawing.Color]::Black
     }
@@ -287,7 +322,7 @@ $WallpaperMethods = [ordered]@{
                 Label   = "Background color"
                 Type    = "Combo"
                 Default = "Black"
-                Choices = @("Black","White","Gray","Dark Gray","Navy","Dark Green","Maroon","Custom…")
+                Choices = @($NamedBgColors.Keys) + $CustomColorChoice
                 CLIName = "BgColor"
                 Tooltip = "Color shown behind the wallpaper when it does not cover the full screen"
             }
@@ -301,26 +336,7 @@ $WallpaperMethods = [ordered]@{
             $posMap = @{ Center=0; Tile=1; Stretch=2; Fit=3; Fill=4; Span=5 }
             $posVal = if ($posMap.ContainsKey($position)) { [uint32]$posMap[$position] } else { [uint32]4 }
 
-            $colorMap = @{
-                'Black'     = [uint32]0x00000000
-                'White'     = [uint32]0x00FFFFFF
-                'Gray'      = [uint32]0x00808080
-                'Dark Gray' = [uint32]0x00404040
-                'Navy'      = [uint32]0x00800000   # COLORREF is BGR
-                'Dark Green'= [uint32]0x00008000
-                'Maroon'    = [uint32]0x00000080
-            }
-            $colorVal = if ($bgColor -like 'Custom:#*') {
-                $hex = $bgColor -replace 'Custom:#',''
-                $r = [Convert]::ToUInt32($hex.Substring(0,2), 16)
-                $g = [Convert]::ToUInt32($hex.Substring(2,2), 16)
-                $b = [Convert]::ToUInt32($hex.Substring(4,2), 16)
-                [uint32](($b -shl 16) -bor ($g -shl 8) -bor $r)
-            } elseif ($colorMap.ContainsKey($bgColor)) {
-                $colorMap[$bgColor]
-            } else {
-                [uint32]0
-            }
+            $colorVal = Resolve-BgColor $bgColor
 
             Write-Log INFO "COM method — monitor:$mon position:$position($posVal) bg:$bgColor"
             try {
@@ -779,7 +795,6 @@ $controlStore = @{}
 $script:CustomColor    = [System.Drawing.Color]::Black
 $script:ColorSwatchCtl = $null
 $script:EnabledWhenJobs = @()
-$script:NamedColorMap    = @{}
 $script:BgColorChanging = $false
 
 # ── Helper: sync both BgColor controls from a System.Drawing.Color ────────────
@@ -801,7 +816,6 @@ function Update-ParamsPanel {
     $script:EnabledWhenJobs = @()   # reset on every panel rebuild
     $script:CustomColor     = [System.Drawing.Color]::Black
     $script:ColorSwatchCtl  = $null
-    $script:NamedColorMap    = @{}
     $script:BgColorChanging = $false
 
     $methodDef = $WallpaperMethods[$MethodKey]
@@ -909,17 +923,6 @@ function Update-ParamsPanel {
                     $script:CustomColor    = Get-DesktopBgColor
                     $script:ColorSwatchCtl = $colorSwatch
 
-                    # Named-color lookup in script scope so event handler closures can reach it
-                    $script:NamedColorMap = @{
-                        'Black'     = [System.Drawing.Color]::Black
-                        'White'     = [System.Drawing.Color]::White
-                        'Gray'      = [System.Drawing.Color]::Gray
-                        'Dark Gray' = [System.Drawing.Color]::FromArgb(64,64,64)
-                        'Navy'      = [System.Drawing.Color]::Navy
-                        'Dark Green'= [System.Drawing.Color]::DarkGreen
-                        'Maroon'    = [System.Drawing.Color]::Maroon
-                    }
-
                     # When the combo changes → update BOTH swatches (options panel + main)
                     # Guard flag prevents re-entrancy: setting SelectedIndex inside the handler
                     # would retrigger SelectedIndexChanged and reopen the ColorDialog.
@@ -931,7 +934,7 @@ function Update-ParamsPanel {
                         $sel = $sender.SelectedItem.ToString()
                         if ([string]::IsNullOrEmpty($sel)) { return }
 
-                        if ($sel -eq 'Custom…') {
+                        if ($sel -eq $CustomColorChoice) {
                             $script:BgColorChanging = $true
                             $cd = New-Object System.Windows.Forms.ColorDialog
                             $cd.Color    = $script:CustomColor
@@ -945,8 +948,8 @@ function Update-ParamsPanel {
                             }
                             $cd.Dispose()
                             $script:BgColorChanging = $false
-                        } elseif ($script:NamedColorMap -and $script:NamedColorMap.ContainsKey($sel)) {
-                            Sync-BgColorDisplay $script:NamedColorMap[$sel]
+                        } elseif ($NamedBgColors.Contains($sel)) {
+                            Sync-BgColorDisplay $NamedBgColors[$sel]
                         }
                     })
                 }
@@ -1042,9 +1045,8 @@ function Get-GUIParams {
                         }
                     }
 
-                    if ($pKey -eq "BgColor" -and $val -eq 'Custom…') {
-                        $c = $script:CustomColor
-                        $val = "Custom:#$($c.R.ToString('X2'))$($c.G.ToString('X2'))$($c.B.ToString('X2'))"
+                    if ($pKey -eq "BgColor" -and $val -eq $CustomColorChoice) {
+                        $val = ConvertTo-CustomColorValue $script:CustomColor
                     }
                     $result[$pKey] = $val
                 } else {
@@ -1110,7 +1112,7 @@ $bgColorBtn.Add_Click({
         if ($activeMethod -eq "COM") {
             $comboCtl = $controlStore["COM.BgColor"]
             if ($comboCtl) {
-                $customIdx = $comboCtl.Items.IndexOf('Custom…')
+                $customIdx = $comboCtl.Items.IndexOf($CustomColorChoice)
                 if ($customIdx -ge 0) {
                     $script:BgColorChanging = $true
                     $comboCtl.SelectedIndex = $customIdx
@@ -1120,11 +1122,9 @@ $bgColorBtn.Add_Click({
         }
 
         # Apply the color immediately via COM (best-effort)
-        $r = $pickedColor.R; $g = $pickedColor.G; $b = $pickedColor.B
-        $colorRef = [uint32](($b -shl 16) -bor ($g -shl 8) -bor $r)
         try {
-            [WallpaperCOM]::SetBackgroundColor($colorRef)
-            Write-Log SUCCESS "Background color applied: R=$r G=$g B=$b"
+            [WallpaperCOM]::SetBackgroundColor((ConvertTo-ColorRef $pickedColor))
+            Write-Log SUCCESS "Background color applied: R=$($pickedColor.R) G=$($pickedColor.G) B=$($pickedColor.B)"
         } catch {
             Write-Log WARNING "Could not apply background color immediately (COM unavailable): $($_.Exception.Message)"
         }
