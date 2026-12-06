@@ -834,12 +834,14 @@ function Update-ParamsPanel {
                     $depVal   = $depParam.Value
                     $targetCB = $cb
 
+                    # GetNewClosure: the handler runs after this function returns,
+                    # when its local variables would otherwise be out of scope.
                     $updateEnabled = {
                         $radioMap = $controlStore["$MethodKey.$depKey"]
                         if ($radioMap -and $radioMap[$depVal]) {
                             $targetCB.Enabled = $radioMap[$depVal].Checked
                         }
-                    }
+                    }.GetNewClosure()
                     $script:EnabledWhenJobs += @{
                         Action   = $updateEnabled
                         RadioKey = "$MethodKey.$depKey"
