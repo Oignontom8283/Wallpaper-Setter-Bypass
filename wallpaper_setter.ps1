@@ -124,7 +124,6 @@ public static class WallpaperCOM {
             dw.GetMonitorRECT(dev, out r);
             if (r.Left == left && r.Top == top) { return dev; }
         }
-        if (n > 0) { return dw.GetMonitorDevicePathAt(0); }
         return null;
     }
 
