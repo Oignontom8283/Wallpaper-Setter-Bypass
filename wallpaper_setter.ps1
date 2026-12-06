@@ -371,6 +371,7 @@ $WallpaperMethods = [ordered]@{
             Write-Log INFO "SPI method — mode:$mode stretch:$stretch spanned:$spanned"
 
             try {
+                $ErrorActionPreference = 'Stop'
                 # SPI method: write registry values directly, then refresh via [WallpaperSPI]
                 # Does NOT use WallpaperCOM or WallpaperRegistry
                 $regPath = 'HKCU:\Control Panel\Desktop'
@@ -391,7 +392,9 @@ $WallpaperMethods = [ordered]@{
 
                 Set-ItemProperty $regPath Wallpaper $Path
                 # Uses only WallpaperSPI for the Win32 call
-                [WallpaperSPI]::Refresh($Path) | Out-Null
+                if (-not [WallpaperSPI]::Refresh($Path)) {
+                    throw "SystemParametersInfo failed (Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+                }
                 Write-Log SUCCESS "SPI method succeeded"
                 return $true
             } catch {
@@ -420,10 +423,11 @@ $WallpaperMethods = [ordered]@{
             $mode = $Params.DisplayMode
             Write-Log INFO "Registry method — mode:$mode"
             try {
+                $ErrorActionPreference = 'Stop'
                 # Registry method: only direct registry writes + [WallpaperRegistry] refresh
                 # Does NOT use WallpaperCOM or WallpaperSPI
                 $regPath = 'HKCU:\Control Panel\Desktop'
-                Set-ItemProperty $regPath Wallpaper $Path -EA Stop
+                Set-ItemProperty $regPath Wallpaper $Path
                 if ($mode -eq "tile") {
                     Set-ItemProperty $regPath WallpaperStyle 1
                     Set-ItemProperty $regPath TileWallpaper  1
@@ -432,7 +436,9 @@ $WallpaperMethods = [ordered]@{
                     Set-ItemProperty $regPath TileWallpaper  0
                 }
                 # Uses only WallpaperRegistry for the Win32 call
-                [WallpaperRegistry]::Refresh($Path) | Out-Null
+                if (-not [WallpaperRegistry]::Refresh($Path)) {
+                    Write-Log WARNING "Desktop refresh failed — the wallpaper will appear after the next sign-in"
+                }
                 Write-Log SUCCESS "Registry method succeeded"
                 return $true
             } catch {
