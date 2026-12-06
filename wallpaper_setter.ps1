@@ -38,7 +38,7 @@ Add-Type -AssemblyName System.Drawing
 
 # ── Native interop ─────────────────────────────────────────────────────────────
 # Guard: only compile once per session.
-if (-not ([System.Management.Automation.PSTypeName]'WallpaperNative').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'WallpaperCOM').Type) {
     Add-Type -Language CSharp -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -88,18 +88,8 @@ public static class WallpaperCOM {
         return (IDesktopWallpaper)new DesktopWallpaperCOM();
     }
 
-    public static void SetAll(string path) {
-        IDesktopWallpaper dw = GetCOM();
-        dw.SetWallpaper(null, path);
-    }
-
-    public static void SetAllWithPosition(string path, uint position) {
-        IDesktopWallpaper dw = GetCOM();
-        dw.SetPosition(position);
-        dw.SetWallpaper(null, path);
-    }
-
-    public static void SetMonitorWithPosition(string devPath, string path, uint position) {
+    // devPath = null applies the wallpaper to every monitor
+    public static void SetWallpaper(string devPath, string path, uint position) {
         IDesktopWallpaper dw = GetCOM();
         dw.SetPosition(position);
         dw.SetWallpaper(devPath, path);
@@ -125,11 +115,6 @@ public static class WallpaperCOM {
             if (r.Left == left && r.Top == top) { return dev; }
         }
         return null;
-    }
-
-    public static uint GetMonitorCount() {
-        IDesktopWallpaper dw = GetCOM();
-        return dw.GetMonitorDevicePathCount();
     }
 }
 
@@ -238,6 +223,19 @@ function Get-MonitorList {
     return ,$result
 }
 
+# Maps a monitor selector to a Screen, or $null if it matches none.
+# Accepts: primary | current (monitor under the cursor) | index (0,1,2…) | device name (\\.\DISPLAY1)
+function Resolve-TargetScreen {
+    param([string]$Monitor)
+    $screens = [System.Windows.Forms.Screen]::AllScreens
+    switch -Regex ($Monitor) {
+        '^primary$' { return [System.Windows.Forms.Screen]::PrimaryScreen }
+        '^current$' { return [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position) }
+        '^\d+$'     { if ([int]$Monitor -lt $screens.Count) { return $screens[[int]$Monitor] }; return $null }
+        default     { return $screens | Where-Object DeviceName -eq $Monitor | Select-Object -First 1 }
+    }
+}
+
 # Helper: read current desktop background color via COM
 # Returns System.Drawing.Color; falls back to Black if COM unavailable
 function Get-DesktopBgColor {
@@ -329,39 +327,19 @@ $WallpaperMethods = [ordered]@{
                 # COM method uses only [WallpaperCOM]
                 [WallpaperCOM]::SetBackgroundColor($colorVal)
 
-                if ($mon -eq "all" -or $position -eq "Span") {
-                    [WallpaperCOM]::SetAllWithPosition($Path, $posVal)
-                } else {
-                    $target = $null
-                    if ($mon -eq "primary") {
-                        $target = [System.Windows.Forms.Screen]::PrimaryScreen
-                    } elseif ($mon -eq "current") {
-                        # "current" = monitor containing the cursor
-                        $pt = [System.Windows.Forms.Cursor]::Position
-                        $target = [System.Windows.Forms.Screen]::FromPoint($pt)
-                    } elseif ($mon -match '^\d+$') {
-                        $idx = [int]$mon
-                        $all = [System.Windows.Forms.Screen]::AllScreens
-                        if ($idx -lt $all.Count) { $target = $all[$idx] }
-                    } else {
-                        foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
-                            if ($s.DeviceName -eq $mon) { $target = $s; break }
-                        }
-                    }
-
-                    if ($target) {
-                        $devPath = [WallpaperCOM]::GetMonitorDevPath($target.Bounds.Left, $target.Bounds.Top)
-                        if ($devPath) {
-                            [WallpaperCOM]::SetMonitorWithPosition($devPath, $Path, $posVal)
-                        } else {
-                            Write-Log WARNING "Could not resolve monitor device path, applying to all"
-                            [WallpaperCOM]::SetAllWithPosition($Path, $posVal)
-                        }
-                    } else {
+                $devPath = $null   # null = every monitor
+                if ($mon -ne "all" -and $position -ne "Span") {
+                    $target = Resolve-TargetScreen $mon
+                    if (-not $target) {
                         Write-Log WARNING "Monitor '$mon' not found — applying to all"
-                        [WallpaperCOM]::SetAllWithPosition($Path, $posVal)
+                    } else {
+                        $devPath = [WallpaperCOM]::GetMonitorDevPath($target.Bounds.Left, $target.Bounds.Top)
+                        if (-not $devPath) {
+                            Write-Log WARNING "Could not resolve monitor device path — applying to all"
+                        }
                     }
                 }
+                [WallpaperCOM]::SetWallpaper($devPath, $Path, $posVal)
                 Write-Log SUCCESS "COM method succeeded"
                 return $true
             } catch {
