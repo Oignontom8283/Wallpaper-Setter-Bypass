@@ -288,12 +288,27 @@ function Get-DesktopBgColor {
 # ==============================================================================
 #  METHOD REGISTRY
 #
+#  Each method declares its parameters (used to build both the CLI mapping and
+#  the GUI options panel) and an Apply block that throws on failure.
+#
 #  STRICT SEPARATION: each method's Apply block uses ONLY its own static class:
 #    COM      → [WallpaperCOM]
 #    SPI      → [WallpaperSPI]
 #    Registry → [WallpaperRegistry]
 #  No method calls helpers belonging to another method.
 # ==============================================================================
+
+# IDesktopWallpaper DESKTOP_WALLPAPER_POSITION values
+$ComPositions = [ordered]@{ Center = 0; Tile = 1; Stretch = 2; Fit = 3; Fill = 4; Span = 5 }
+
+# Writes the wallpaper path and style to HKCU\Control Panel\Desktop (SPI and Registry methods).
+function Set-DesktopWallpaperKey {
+    param([string]$Path, [int]$Style, [bool]$Tile)
+    $key = 'HKCU:\Control Panel\Desktop'
+    Set-ItemProperty $key Wallpaper      $Path -ErrorAction Stop
+    Set-ItemProperty $key WallpaperStyle $Style -ErrorAction Stop
+    Set-ItemProperty $key TileWallpaper  ([int]$Tile) -ErrorAction Stop
+}
 
 $WallpaperMethods = [ordered]@{
 
@@ -314,7 +329,7 @@ $WallpaperMethods = [ordered]@{
                 Label   = "Position"
                 Type    = "Radio"
                 Default = "Fill"
-                Choices = @("Center","Tile","Stretch","Fit","Fill","Span")
+                Choices = @($ComPositions.Keys)
                 CLIName = "Position"
                 Tooltip = "Center: centered · Tile: repeated · Stretch: distorted fill · Fit: letterboxed · Fill: cropped fill · Span: across all monitors"
             }
@@ -331,37 +346,24 @@ $WallpaperMethods = [ordered]@{
             param([string]$Path, [hashtable]$Params)
             $mon      = $Params.Monitor
             $position = $Params.Position
-            $bgColor  = $Params.BgColor
+            $posVal   = if ($ComPositions.Contains($position)) { [uint32]$ComPositions[$position] } else { [uint32]$ComPositions.Fill }
+            Write-Log INFO "COM method — monitor:$mon position:$position($posVal) bg:$($Params.BgColor)"
 
-            $posMap = @{ Center=0; Tile=1; Stretch=2; Fit=3; Fill=4; Span=5 }
-            $posVal = if ($posMap.ContainsKey($position)) { [uint32]$posMap[$position] } else { [uint32]4 }
+            [WallpaperCOM]::SetBackgroundColor((Resolve-BgColor $Params.BgColor))
 
-            $colorVal = Resolve-BgColor $bgColor
-
-            Write-Log INFO "COM method — monitor:$mon position:$position($posVal) bg:$bgColor"
-            try {
-                # COM method uses only [WallpaperCOM]
-                [WallpaperCOM]::SetBackgroundColor($colorVal)
-
-                $devPath = $null   # null = every monitor
-                if ($mon -ne "all" -and $position -ne "Span") {
-                    $target = Resolve-TargetScreen $mon
-                    if (-not $target) {
-                        Write-Log WARNING "Monitor '$mon' not found — applying to all"
-                    } else {
-                        $devPath = [WallpaperCOM]::GetMonitorDevPath($target.Bounds.Left, $target.Bounds.Top)
-                        if (-not $devPath) {
-                            Write-Log WARNING "Could not resolve monitor device path — applying to all"
-                        }
+            $devPath = $null   # null = every monitor
+            if ($mon -ne "all" -and $position -ne "Span") {
+                $target = Resolve-TargetScreen $mon
+                if (-not $target) {
+                    Write-Log WARNING "Monitor '$mon' not found — applying to all"
+                } else {
+                    $devPath = [WallpaperCOM]::GetMonitorDevPath($target.Bounds.Left, $target.Bounds.Top)
+                    if (-not $devPath) {
+                        Write-Log WARNING "Could not resolve monitor device path — applying to all"
                     }
                 }
-                [WallpaperCOM]::SetWallpaper($devPath, $Path, $posVal)
-                Write-Log SUCCESS "COM method succeeded"
-                return $true
-            } catch {
-                Write-Log ERROR "COM method failed: $($_.Exception.Message)"
-                return $false
             }
+            [WallpaperCOM]::SetWallpaper($devPath, $Path, $posVal)
         }
     }
 
@@ -401,36 +403,14 @@ $WallpaperMethods = [ordered]@{
             $spanned = [bool]$Params.Spanned
             Write-Log INFO "SPI method — mode:$mode stretch:$stretch spanned:$spanned"
 
-            try {
-                $ErrorActionPreference = 'Stop'
-                # SPI method: write registry values directly, then refresh via [WallpaperSPI]
-                # Does NOT use WallpaperCOM or WallpaperRegistry
-                $regPath = 'HKCU:\Control Panel\Desktop'
+            # WallpaperStyle: 22 span · 1 tile · 2 stretch · 6 fit
+            if     ($spanned)         { Set-DesktopWallpaperKey $Path 22 $false }
+            elseif ($mode -eq "tile") { Set-DesktopWallpaperKey $Path 1  $true  }
+            elseif ($stretch)         { Set-DesktopWallpaperKey $Path 2  $false }
+            else                      { Set-DesktopWallpaperKey $Path 6  $false }
 
-                if ($spanned) {
-                    Set-ItemProperty $regPath WallpaperStyle 22
-                    Set-ItemProperty $regPath TileWallpaper  0
-                } elseif ($mode -eq "tile") {
-                    Set-ItemProperty $regPath WallpaperStyle 1
-                    Set-ItemProperty $regPath TileWallpaper  1
-                } elseif ($stretch) {
-                    Set-ItemProperty $regPath WallpaperStyle 2
-                    Set-ItemProperty $regPath TileWallpaper  0
-                } else {
-                    Set-ItemProperty $regPath WallpaperStyle 6
-                    Set-ItemProperty $regPath TileWallpaper  0
-                }
-
-                Set-ItemProperty $regPath Wallpaper $Path
-                # Uses only WallpaperSPI for the Win32 call
-                if (-not [WallpaperSPI]::Refresh($Path)) {
-                    throw "SystemParametersInfo failed (Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
-                }
-                Write-Log SUCCESS "SPI method succeeded"
-                return $true
-            } catch {
-                Write-Log ERROR "SPI method failed: $($_.Exception.Message)"
-                return $false
+            if (-not [WallpaperSPI]::Refresh($Path)) {
+                throw "SystemParametersInfo failed (Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
             }
         }
     }
@@ -453,28 +433,12 @@ $WallpaperMethods = [ordered]@{
             param([string]$Path, [hashtable]$Params)
             $mode = $Params.DisplayMode
             Write-Log INFO "Registry method — mode:$mode"
-            try {
-                $ErrorActionPreference = 'Stop'
-                # Registry method: only direct registry writes + [WallpaperRegistry] refresh
-                # Does NOT use WallpaperCOM or WallpaperSPI
-                $regPath = 'HKCU:\Control Panel\Desktop'
-                Set-ItemProperty $regPath Wallpaper $Path
-                if ($mode -eq "tile") {
-                    Set-ItemProperty $regPath WallpaperStyle 1
-                    Set-ItemProperty $regPath TileWallpaper  1
-                } else {
-                    Set-ItemProperty $regPath WallpaperStyle 6
-                    Set-ItemProperty $regPath TileWallpaper  0
-                }
-                # Uses only WallpaperRegistry for the Win32 call
-                if (-not [WallpaperRegistry]::Refresh($Path)) {
-                    Write-Log WARNING "Desktop refresh failed — the wallpaper will appear after the next sign-in"
-                }
-                Write-Log SUCCESS "Registry method succeeded"
-                return $true
-            } catch {
-                Write-Log ERROR "Registry method failed: $($_.Exception.Message)"
-                return $false
+
+            if ($mode -eq "tile") { Set-DesktopWallpaperKey $Path 1 $true }
+            else                  { Set-DesktopWallpaperKey $Path 6 $false }
+
+            if (-not [WallpaperRegistry]::Refresh($Path)) {
+                Write-Log WARNING "Desktop refresh failed — the wallpaper will appear after the next sign-in"
             }
         }
     }
@@ -484,12 +448,12 @@ $WallpaperMethods = [ordered]@{
 #  APPLY DISPATCHER
 # ==============================================================================
 
+# Validates the image, runs the method's Apply block and reports the outcome. Returns $true on success.
 function Invoke-SetWallpaper {
     param(
         [string]$Path,
         [string]$MethodKey,
-        [hashtable]$Params,
-        [bool]$IsGUI = $false
+        [hashtable]$Params
     )
 
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) {
@@ -508,8 +472,14 @@ function Invoke-SetWallpaper {
     }
 
     Write-Log INFO "=== Applying wallpaper via $($methodDef.Name) ==="
-    $result = & $methodDef.Apply $Path $Params
-    return $result
+    try {
+        & $methodDef.Apply $Path $Params | Out-Null
+        Write-Log SUCCESS "$MethodKey method succeeded"
+        return $true
+    } catch {
+        Write-Log ERROR "$MethodKey method failed: $($_.Exception.Message)"
+        return $false
+    }
 }
 
 # ==============================================================================
@@ -593,7 +563,7 @@ if (-not [string]::IsNullOrWhiteSpace($Path)) {
         $cliParams[$pKey] = if ($null -ne $val) { $val } else { $pDef.Default }
     }
 
-    $ok = Invoke-SetWallpaper -Path $Path -MethodKey $Method -Params $cliParams -IsGUI $false
+    $ok = Invoke-SetWallpaper -Path $Path -MethodKey $Method -Params $cliParams
 
     if ($ok) {
         [System.Windows.Forms.MessageBox]::Show(
@@ -1140,7 +1110,7 @@ $applyBtn.Add_Click({
     if (-not $activeMethod) { return }
 
     $guiParams = Get-GUIParams -MethodKey $activeMethod
-    $ok = Invoke-SetWallpaper -Path $pathBox.Text -MethodKey $activeMethod -Params $guiParams -IsGUI $true
+    $ok = Invoke-SetWallpaper -Path $pathBox.Text -MethodKey $activeMethod -Params $guiParams
 
     if ($ok) {
         # Refresh swatch to reflect the actual applied BG color
