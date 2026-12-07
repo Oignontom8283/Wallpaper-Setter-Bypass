@@ -564,8 +564,8 @@ if (-not [string]::IsNullOrWhiteSpace($Path)) {
         $cliParams[$pKey] = if ($null -ne $val) { $val } else { $pDef.Default }
     }
 
+    # No dialog in CLI mode: the console log and the exit code report the result
     $ok = Invoke-SetWallpaper -Path $Path -MethodKey $Method -Params $cliParams
-    Show-ResultDialog $ok
     exit ([int](-not $ok))
 }
 
