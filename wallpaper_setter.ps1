@@ -38,7 +38,7 @@ Add-Type -AssemblyName System.Drawing
 
 # ── Native interop ─────────────────────────────────────────────────────────────
 # Guard: only compile once per session.
-if (-not ([System.Management.Automation.PSTypeName]'WallpaperNative').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'WallpaperCOM').Type) {
     Add-Type -Language CSharp -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -88,18 +88,8 @@ public static class WallpaperCOM {
         return (IDesktopWallpaper)new DesktopWallpaperCOM();
     }
 
-    public static void SetAll(string path) {
-        IDesktopWallpaper dw = GetCOM();
-        dw.SetWallpaper(null, path);
-    }
-
-    public static void SetAllWithPosition(string path, uint position) {
-        IDesktopWallpaper dw = GetCOM();
-        dw.SetPosition(position);
-        dw.SetWallpaper(null, path);
-    }
-
-    public static void SetMonitorWithPosition(string devPath, string path, uint position) {
+    // devPath = null applies the wallpaper to every monitor
+    public static void SetWallpaper(string devPath, string path, uint position) {
         IDesktopWallpaper dw = GetCOM();
         dw.SetPosition(position);
         dw.SetWallpaper(devPath, path);
@@ -124,13 +114,41 @@ public static class WallpaperCOM {
             dw.GetMonitorRECT(dev, out r);
             if (r.Left == left && r.Top == top) { return dev; }
         }
-        if (n > 0) { return dw.GetMonitorDevicePathAt(0); }
         return null;
     }
+}
 
-    public static uint GetMonitorCount() {
-        IDesktopWallpaper dw = GetCOM();
-        return dw.GetMonitorDevicePathCount();
+// Display enumeration — used only to label monitors in the GUI
+public static class DisplayDevices {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]  public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool EnumDisplayDevices(string device, uint index,
+                                                  ref DISPLAY_DEVICE dd, uint flags);
+
+    private const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
+
+    // Returns the PnP instance IDs (e.g. DISPLAY\ABC1234\5&1a2b&0&UID4352) of the
+    // monitors attached to a display adapter such as \\.\DISPLAY1.
+    public static string[] GetMonitorInstanceIds(string adapter) {
+        var ids = new System.Collections.Generic.List<string>();
+        var dd = new DISPLAY_DEVICE();
+        dd.cb = Marshal.SizeOf(dd);
+        for (uint i = 0; EnumDisplayDevices(adapter, i, ref dd, EDD_GET_DEVICE_INTERFACE_NAME); i++) {
+            // \\?\DISPLAY#ABC1234#5&1a2b&0&UID4352#{guid} -> DISPLAY\ABC1234\5&1a2b&0&UID4352
+            string[] parts = dd.DeviceID.Split('#');
+            if (parts.Length >= 3) { ids.Add("DISPLAY\\" + parts[1] + "\\" + parts[2]); }
+            dd.cb = Marshal.SizeOf(dd);
+        }
+        return ids.ToArray();
     }
 }
 
@@ -182,11 +200,12 @@ function Get-MonitorList {
     $screens = [System.Windows.Forms.Screen]::AllScreens
     $result  = @()
 
+    # Monitor model names, keyed by PnP instance ID (WMI suffixes it with "_0")
     $nameMap = @{}
     try {
-        foreach ($wm in (Get-WmiObject -Namespace root\wmi -Class WmiMonitorID -EA Stop | Where-Object Active)) {
-            $n = -join ($wm.UserFriendlyName | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ })
-            if ($n) { $nameMap[($wm.InstanceName -split '\\')[1]] = $n.Trim() }
+        foreach ($wm in (Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -EA Stop | Where-Object Active)) {
+            $n = (-join ($wm.UserFriendlyName | Where-Object { $_ } | ForEach-Object { [char]$_ })).Trim()
+            if ($n) { $nameMap[$wm.InstanceName -replace '_\d+$', ''] = $n }
         }
     } catch {}
 
@@ -194,23 +213,83 @@ function Get-MonitorList {
         $s    = $screens[$i]
         $dev  = $s.DeviceName -replace '\\\\.\\',''
         $label= if ($s.Primary) { "$dev (Primary)" } else { "$dev (Monitor $($i+1))" }
-        foreach ($k in $nameMap.Keys) {
-            if ($dev -like "*$k*" -or $k -like "*$dev*") { $label += " — $($nameMap[$k])"; break }
+        if ($nameMap.Count) {
+            foreach ($id in [DisplayDevices]::GetMonitorInstanceIds($s.DeviceName)) {
+                if ($nameMap.ContainsKey($id)) { $label += " — $($nameMap[$id])"; break }
+            }
         }
         $result += [PSCustomObject]@{ Index=$i; Name=$label; IsPrimary=$s.Primary; Screen=$s }
     }
     return ,$result
 }
 
-# Helper: read current desktop background color via COM
-# Returns System.Drawing.Color; falls back to Black if COM unavailable
+# Maps a monitor selector to a Screen, or $null if it matches none.
+# Accepts: primary | current (monitor under the cursor) | index (0,1,2…) | device name (\\.\DISPLAY1)
+function Resolve-TargetScreen {
+    param([string]$Monitor)
+    $screens = [System.Windows.Forms.Screen]::AllScreens
+    switch -Regex ($Monitor) {
+        '^primary$' { return [System.Windows.Forms.Screen]::PrimaryScreen }
+        '^current$' { return [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position) }
+        '^\d+$'     { if ([int]$Monitor -lt $screens.Count) { return $screens[[int]$Monitor] }; return $null }
+        default     { return $screens | Where-Object DeviceName -eq $Monitor | Select-Object -First 1 }
+    }
+}
+
+function Show-ResultDialog {
+    param([bool]$Success)
+    if ($Success) {
+        $text, $title, $icon = "Wallpaper applied successfully!", "Success", 'Information'
+    } else {
+        $text, $title, $icon = "Failed to apply wallpaper.`nCheck the console for details.", "Error", 'Error'
+    }
+    [System.Windows.Forms.MessageBox]::Show($text, $title, 'OK', $icon) | Out-Null
+}
+
+# ── Background colors ─────────────────────────────────────────────────────────
+# Named colors offered by -BgColor and the GUI; any other color is passed as "Custom:#RRGGBB".
+$NamedBgColors = [ordered]@{
+    'Black'      = [System.Drawing.Color]::FromArgb(  0,   0,   0)
+    'White'      = [System.Drawing.Color]::FromArgb(255, 255, 255)
+    'Gray'       = [System.Drawing.Color]::FromArgb(128, 128, 128)
+    'Dark Gray'  = [System.Drawing.Color]::FromArgb( 64,  64,  64)
+    'Navy'       = [System.Drawing.Color]::FromArgb(  0,   0, 128)
+    'Dark Green' = [System.Drawing.Color]::FromArgb(  0, 128,   0)
+    'Maroon'     = [System.Drawing.Color]::FromArgb(128,   0,   0)
+}
+$CustomColorChoice = 'Custom…'
+
+# Win32 COLORREF layout: 0x00BBGGRR
+function ConvertTo-ColorRef {
+    param([System.Drawing.Color]$Color)
+    return [uint32](([uint32]$Color.B -shl 16) -bor ([uint32]$Color.G -shl 8) -bor $Color.R)
+}
+
+function ConvertFrom-ColorRef {
+    param([uint32]$ColorRef)
+    return [System.Drawing.Color]::FromArgb($ColorRef -band 0xFF, ($ColorRef -shr 8) -band 0xFF, ($ColorRef -shr 16) -band 0xFF)
+}
+
+function ConvertTo-CustomColorValue {
+    param([System.Drawing.Color]$Color)
+    return 'Custom:#{0:X2}{1:X2}{2:X2}' -f $Color.R, $Color.G, $Color.B
+}
+
+# Turns a -BgColor value (named color or "Custom:#RRGGBB") into a COLORREF; unknown values give black.
+function Resolve-BgColor {
+    param([string]$Value)
+    if ($Value -match '^Custom:#([0-9A-Fa-f]{6})$') {
+        $rgb = [Convert]::ToInt32($Matches[1], 16)
+        return ConvertTo-ColorRef ([System.Drawing.Color]::FromArgb(($rgb -shr 16) -band 0xFF, ($rgb -shr 8) -band 0xFF, $rgb -band 0xFF))
+    }
+    if ($NamedBgColors.Contains($Value)) { return ConvertTo-ColorRef $NamedBgColors[$Value] }
+    return [uint32]0
+}
+
+# Current desktop background color via COM; black if COM is unavailable
 function Get-DesktopBgColor {
     try {
-        $colorRef = [WallpaperCOM]::GetBackgroundColor()   # 0x00BBGGRR
-        $b = ($colorRef -shr 16) -band 0xFF
-        $g = ($colorRef -shr  8) -band 0xFF
-        $r =  $colorRef          -band 0xFF
-        return [System.Drawing.Color]::FromArgb($r, $g, $b)
+        return ConvertFrom-ColorRef ([WallpaperCOM]::GetBackgroundColor())
     } catch {
         return [System.Drawing.Color]::Black
     }
@@ -219,12 +298,27 @@ function Get-DesktopBgColor {
 # ==============================================================================
 #  METHOD REGISTRY
 #
+#  Each method declares its parameters (used to build both the CLI mapping and
+#  the GUI options panel) and an Apply block that throws on failure.
+#
 #  STRICT SEPARATION: each method's Apply block uses ONLY its own static class:
 #    COM      → [WallpaperCOM]
 #    SPI      → [WallpaperSPI]
 #    Registry → [WallpaperRegistry]
 #  No method calls helpers belonging to another method.
 # ==============================================================================
+
+# IDesktopWallpaper DESKTOP_WALLPAPER_POSITION values
+$ComPositions = [ordered]@{ Center = 0; Tile = 1; Stretch = 2; Fit = 3; Fill = 4; Span = 5 }
+
+# Writes the wallpaper path and style to HKCU\Control Panel\Desktop (SPI and Registry methods).
+function Set-DesktopWallpaperKey {
+    param([string]$Path, [int]$Style, [bool]$Tile)
+    $key = 'HKCU:\Control Panel\Desktop'
+    Set-ItemProperty $key Wallpaper      $Path -ErrorAction Stop
+    Set-ItemProperty $key WallpaperStyle $Style -ErrorAction Stop
+    Set-ItemProperty $key TileWallpaper  ([int]$Tile) -ErrorAction Stop
+}
 
 $WallpaperMethods = [ordered]@{
 
@@ -245,7 +339,7 @@ $WallpaperMethods = [ordered]@{
                 Label   = "Position"
                 Type    = "Radio"
                 Default = "Fill"
-                Choices = @("Center","Tile","Stretch","Fit","Fill","Span")
+                Choices = @($ComPositions.Keys)
                 CLIName = "Position"
                 Tooltip = "Center: centered · Tile: repeated · Stretch: distorted fill · Fit: letterboxed · Fill: cropped fill · Span: across all monitors"
             }
@@ -253,7 +347,7 @@ $WallpaperMethods = [ordered]@{
                 Label   = "Background color"
                 Type    = "Combo"
                 Default = "Black"
-                Choices = @("Black","White","Gray","Dark Gray","Navy","Dark Green","Maroon","Custom…")
+                Choices = @($NamedBgColors.Keys) + $CustomColorChoice
                 CLIName = "BgColor"
                 Tooltip = "Color shown behind the wallpaper when it does not cover the full screen"
             }
@@ -262,76 +356,24 @@ $WallpaperMethods = [ordered]@{
             param([string]$Path, [hashtable]$Params)
             $mon      = $Params.Monitor
             $position = $Params.Position
-            $bgColor  = $Params.BgColor
+            $posVal   = if ($ComPositions.Contains($position)) { [uint32]$ComPositions[$position] } else { [uint32]$ComPositions.Fill }
+            Write-Log INFO "COM method — monitor:$mon position:$position($posVal) bg:$($Params.BgColor)"
 
-            $posMap = @{ Center=0; Tile=1; Stretch=2; Fit=3; Fill=4; Span=5 }
-            $posVal = if ($posMap.ContainsKey($position)) { [uint32]$posMap[$position] } else { [uint32]4 }
+            [WallpaperCOM]::SetBackgroundColor((Resolve-BgColor $Params.BgColor))
 
-            $colorMap = @{
-                'Black'     = [uint32]0x00000000
-                'White'     = [uint32]0x00FFFFFF
-                'Gray'      = [uint32]0x00808080
-                'Dark Gray' = [uint32]0x00404040
-                'Navy'      = [uint32]0x00800000   # COLORREF is BGR
-                'Dark Green'= [uint32]0x00008000
-                'Maroon'    = [uint32]0x00000080
-            }
-            $colorVal = if ($bgColor -like 'Custom:#*') {
-                $hex = $bgColor -replace 'Custom:#',''
-                $r = [Convert]::ToUInt32($hex.Substring(0,2), 16)
-                $g = [Convert]::ToUInt32($hex.Substring(2,2), 16)
-                $b = [Convert]::ToUInt32($hex.Substring(4,2), 16)
-                [uint32](($b -shl 16) -bor ($g -shl 8) -bor $r)
-            } elseif ($colorMap.ContainsKey($bgColor)) {
-                $colorMap[$bgColor]
-            } else {
-                [uint32]0
-            }
-
-            Write-Log INFO "COM method — monitor:$mon position:$position($posVal) bg:$bgColor"
-            try {
-                # COM method uses only [WallpaperCOM]
-                [WallpaperCOM]::SetBackgroundColor($colorVal)
-
-                if ($mon -eq "all" -or $position -eq "Span") {
-                    [WallpaperCOM]::SetAllWithPosition($Path, $posVal)
+            $devPath = $null   # null = every monitor
+            if ($mon -ne "all" -and $position -ne "Span") {
+                $target = Resolve-TargetScreen $mon
+                if (-not $target) {
+                    Write-Log WARNING "Monitor '$mon' not found — applying to all"
                 } else {
-                    $target = $null
-                    if ($mon -eq "primary") {
-                        $target = [System.Windows.Forms.Screen]::PrimaryScreen
-                    } elseif ($mon -eq "current") {
-                        # "current" = monitor containing the cursor
-                        $pt = [System.Windows.Forms.Cursor]::Position
-                        $target = [System.Windows.Forms.Screen]::FromPoint($pt)
-                    } elseif ($mon -match '^\d+$') {
-                        $idx = [int]$mon
-                        $all = [System.Windows.Forms.Screen]::AllScreens
-                        if ($idx -lt $all.Count) { $target = $all[$idx] }
-                    } else {
-                        foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
-                            if ($s.DeviceName -eq $mon) { $target = $s; break }
-                        }
-                    }
-
-                    if ($target) {
-                        $devPath = [WallpaperCOM]::GetMonitorDevPath($target.Bounds.Left, $target.Bounds.Top)
-                        if ($devPath) {
-                            [WallpaperCOM]::SetMonitorWithPosition($devPath, $Path, $posVal)
-                        } else {
-                            Write-Log WARNING "Could not resolve monitor device path, applying to all"
-                            [WallpaperCOM]::SetAllWithPosition($Path, $posVal)
-                        }
-                    } else {
-                        Write-Log WARNING "Monitor '$mon' not found — applying to all"
-                        [WallpaperCOM]::SetAllWithPosition($Path, $posVal)
+                    $devPath = [WallpaperCOM]::GetMonitorDevPath($target.Bounds.Left, $target.Bounds.Top)
+                    if (-not $devPath) {
+                        Write-Log WARNING "Could not resolve monitor device path — applying to all"
                     }
                 }
-                Write-Log SUCCESS "COM method succeeded"
-                return $true
-            } catch {
-                Write-Log ERROR "COM method failed: $($_.Exception.Message)"
-                return $false
             }
+            [WallpaperCOM]::SetWallpaper($devPath, $Path, $posVal)
         }
     }
 
@@ -371,33 +413,14 @@ $WallpaperMethods = [ordered]@{
             $spanned = [bool]$Params.Spanned
             Write-Log INFO "SPI method — mode:$mode stretch:$stretch spanned:$spanned"
 
-            try {
-                # SPI method: write registry values directly, then refresh via [WallpaperSPI]
-                # Does NOT use WallpaperCOM or WallpaperRegistry
-                $regPath = 'HKCU:\Control Panel\Desktop'
+            # WallpaperStyle: 22 span · 1 tile · 2 stretch · 6 fit
+            if     ($spanned)         { Set-DesktopWallpaperKey $Path 22 $false }
+            elseif ($mode -eq "tile") { Set-DesktopWallpaperKey $Path 1  $true  }
+            elseif ($stretch)         { Set-DesktopWallpaperKey $Path 2  $false }
+            else                      { Set-DesktopWallpaperKey $Path 6  $false }
 
-                if ($spanned) {
-                    Set-ItemProperty $regPath WallpaperStyle 22
-                    Set-ItemProperty $regPath TileWallpaper  0
-                } elseif ($mode -eq "tile") {
-                    Set-ItemProperty $regPath WallpaperStyle 1
-                    Set-ItemProperty $regPath TileWallpaper  1
-                } elseif ($stretch) {
-                    Set-ItemProperty $regPath WallpaperStyle 2
-                    Set-ItemProperty $regPath TileWallpaper  0
-                } else {
-                    Set-ItemProperty $regPath WallpaperStyle 6
-                    Set-ItemProperty $regPath TileWallpaper  0
-                }
-
-                Set-ItemProperty $regPath Wallpaper $Path
-                # Uses only WallpaperSPI for the Win32 call
-                [WallpaperSPI]::Refresh($Path) | Out-Null
-                Write-Log SUCCESS "SPI method succeeded"
-                return $true
-            } catch {
-                Write-Log ERROR "SPI method failed: $($_.Exception.Message)"
-                return $false
+            if (-not [WallpaperSPI]::Refresh($Path)) {
+                throw "SystemParametersInfo failed (Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
             }
         }
     }
@@ -420,25 +443,12 @@ $WallpaperMethods = [ordered]@{
             param([string]$Path, [hashtable]$Params)
             $mode = $Params.DisplayMode
             Write-Log INFO "Registry method — mode:$mode"
-            try {
-                # Registry method: only direct registry writes + [WallpaperRegistry] refresh
-                # Does NOT use WallpaperCOM or WallpaperSPI
-                $regPath = 'HKCU:\Control Panel\Desktop'
-                Set-ItemProperty $regPath Wallpaper $Path -EA Stop
-                if ($mode -eq "tile") {
-                    Set-ItemProperty $regPath WallpaperStyle 1
-                    Set-ItemProperty $regPath TileWallpaper  1
-                } else {
-                    Set-ItemProperty $regPath WallpaperStyle 6
-                    Set-ItemProperty $regPath TileWallpaper  0
-                }
-                # Uses only WallpaperRegistry for the Win32 call
-                [WallpaperRegistry]::Refresh($Path) | Out-Null
-                Write-Log SUCCESS "Registry method succeeded"
-                return $true
-            } catch {
-                Write-Log ERROR "Registry method failed: $($_.Exception.Message)"
-                return $false
+
+            if ($mode -eq "tile") { Set-DesktopWallpaperKey $Path 1 $true }
+            else                  { Set-DesktopWallpaperKey $Path 6 $false }
+
+            if (-not [WallpaperRegistry]::Refresh($Path)) {
+                Write-Log WARNING "Desktop refresh failed — the wallpaper will appear after the next sign-in"
             }
         }
     }
@@ -448,12 +458,12 @@ $WallpaperMethods = [ordered]@{
 #  APPLY DISPATCHER
 # ==============================================================================
 
+# Validates the image, runs the method's Apply block and reports the outcome. Returns $true on success.
 function Invoke-SetWallpaper {
     param(
         [string]$Path,
         [string]$MethodKey,
-        [hashtable]$Params,
-        [bool]$IsGUI = $false
+        [hashtable]$Params
     )
 
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) {
@@ -472,8 +482,14 @@ function Invoke-SetWallpaper {
     }
 
     Write-Log INFO "=== Applying wallpaper via $($methodDef.Name) ==="
-    $result = & $methodDef.Apply $Path $Params
-    return $result
+    try {
+        & $methodDef.Apply $Path $Params | Out-Null
+        Write-Log SUCCESS "$MethodKey method succeeded"
+        return $true
+    } catch {
+        Write-Log ERROR "$MethodKey method failed: $($_.Exception.Message)"
+        return $false
+    }
 }
 
 # ==============================================================================
@@ -499,7 +515,7 @@ METHOD-SPECIFIC OPTIONS
   COM   (default, per-monitor)
     -Monitor <value>    primary (default) | all | current | 0 | 1 | 2 …
     -Position <value>   Center | Tile | Stretch | Fit | Fill (default) | Span
-    -BgColor <value>    Black (default) | White | Gray | Dark Gray | Navy | Dark Green | Maroon
+    -BgColor <value>    $($NamedBgColors.Keys -join ' | ') | Custom:#RRGGBB   (default: Black)
 
   SPI   (global, classic Win32)
     -DisplayMode        fullscreen (default) | tile
@@ -539,42 +555,18 @@ if (-not [string]::IsNullOrWhiteSpace($Path)) {
         exit 1
     }
 
+    # Each method parameter reads the script parameter named by its CLIName
     $cliParams = @{}
     foreach ($pKey in $methodDef.Params.Keys) {
-        $pDef  = $methodDef.Params[$pKey]
-        $cliName = $pDef.CLIName
-        $val   = $null
-
-        switch ($cliName) {
-            "Monitor"     { $val = $Monitor }
-            "Position"    { $val = $Position }
-            "BgColor"     { $val = $BgColor }
-            "DisplayMode" { $val = $DisplayMode }
-            "Stretch"     { $val = $Stretch.IsPresent }
-            "Spanned"     { $val = $Spanned.IsPresent }
-            default       { $val = $pDef.Default }
-        }
+        $pDef = $methodDef.Params[$pKey]
+        $val  = Get-Variable -Name $pDef.CLIName -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        if ($val -is [switch]) { $val = $val.IsPresent }
         $cliParams[$pKey] = if ($null -ne $val) { $val } else { $pDef.Default }
     }
 
-    $ok = Invoke-SetWallpaper -Path $Path -MethodKey $Method -Params $cliParams -IsGUI $false
-
-    if ($ok) {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Wallpaper applied successfully!",
-            "Success",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        ) | Out-Null
-    } else {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Failed to apply wallpaper. Check the console for details.",
-            "Error",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Error
-        ) | Out-Null
-    }
-    exit
+    $ok = Invoke-SetWallpaper -Path $Path -MethodKey $Method -Params $cliParams
+    Show-ResultDialog $ok
+    exit ([int](-not $ok))
 }
 
 # ==============================================================================
@@ -583,45 +575,76 @@ if (-not [string]::IsNullOrWhiteSpace($Path)) {
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$monitors = Get-MonitorList
+$monitors      = Get-MonitorList
+$initialMethod = 'COM'
 
-# ── Dimensions ────────────────────────────────────────────────────────────────
-# Strategy: fixed generous form height; right side has empty space below preview
-# which is fine. Left panel options group fills all available height to buttons.
-$marginX  = 14
-$marginY  = 14
-$gap      = 14
+$MethodReferenceText = @"
+~~ METHOD REFERENCE ~~
 
-# Fixed form client area
+
+
+COM :
+
+COM (Component Object Model) is the modern, native Windows Shell interface for managing the desktop wallpaper.
+It is the most feature-rich method available: Per-monitor wallpaper support (set a different image on each screen),
+All position styles: Center, Tile, Stretch, Fit, Fill, Span, Desktop background color control, and Full Windows 10/11 compatibility.
+
+IMPORTANT: COM is the most commonly blocked method in managed environments. Corporate IT policies, school networks,
+and kiosk configurations frequently restrict the Shell COM interface via Group Policy or AppLocker rules. If this method fails, try SPI or Registry instead.
+
+
+
+SPI :
+
+SPI is the classic Win32 API call that has existed since Windows 95. It sets the wallpaper globally across all monitors using a single system call:
+Simple tile or fullscreen display modes, Optional stretch-to-fill, and Optional span across all monitors (treated as one wide canvas).
+Multi-monitor support is limited: SPI cannot address individual screens and always applies the same image to every monitor.
+The wallpaper style is written to the registry before the SPI call so that the setting persists after reboot.
+
+SPI is deprecated in the sense that Microsoft no longer extends it, but it remains functional on all current Windows versions.
+It is rarely blocked by Group Policy in professional or educational environments, making it your best fallback when COM is unavailable. If COM fails, try this method first.
+
+
+
+REGISTRY :
+
+This method bypasses all API layers and writes the wallpaper path and style values directly into the Windows registry key:
+HKCU\Control Panel\Desktop. A desktop-refresh system call is then issued to apply the change immediately without requiring a logoff or reboot.
+
+Minimal feature set: fullscreen or tile only. No per-monitor support. No position styles beyond basic fullscreen / tile.
+
+This approach is the most archaic of the three. Use it only as a last resort when both COM and SPI are unavailable.
+It is very rarely blocked, and only in hardened environments with advanced registry protection policies (e.g. write restrictions on HKCU enforced via Group Policy or third-party endpoint security software).
+"@
+
+# ── Layout ────────────────────────────────────────────────────────────────────
+# Fixed-size window: options on the left, 16:9 preview and background color on the right.
+$marginX = 14
+$marginY = 14
+$gap     = 14
+
 $formClientW = 880
-$formClientH = 460          # generous height — white space below preview is OK
-
+$formClientH = 460
 $formW = $formClientW + 16  # FixedDialog border ~8px each side
 $formH = $formClientH + 39  # title bar ~30px + border ~9px
 
-# Left panel
-$leftW    = 400
-$previewX = $marginX + $leftW + $gap   # = 428
-
-# 16:9 preview — width fills remaining right space
-$previewW = $formClientW - $previewX - $marginX   # = 438
-$previewH = [int]($previewW * 9 / 16)             # = 246
-$previewY = $marginY
-
-$previewLabelY = $previewY + $previewH + 4
-
-# Color swatch row below preview label
-$colorRowY = $previewLabelY + 20
-
-# Action buttons anchored to bottom of left panel
-$btnY = $formClientH - $marginY - 30    # = 516
-
-# Left panel sub-layout
+# Left panel: file row, method group, options group (stretches down to the buttons), buttons
+$leftW       = 400
+$groupW      = $leftW - $marginX
 $fileRowY    = 14
 $methodGrpY  = 46
 $methodGrpH  = 60
-$optionsGrpY = $methodGrpY + $methodGrpH + 8   # = 114
-$optionsGrpH = $btnY - $optionsGrpY - 10        # fills up to buttons
+$btnY        = $formClientH - $marginY - 30
+$optionsGrpY = $methodGrpY + $methodGrpH + 8
+$optionsGrpH = $btnY - $optionsGrpY - 10
+
+# Right panel: preview fills the remaining width at 16:9, color row below it
+$previewX      = $marginX + $leftW + $gap
+$previewY      = $marginY
+$previewW      = $formClientW - $previewX - $marginX
+$previewH      = [int]($previewW * 9 / 16)
+$previewLabelY = $previewY + $previewH + 4
+$colorRowY     = $previewLabelY + 20
 
 # ── Form ──────────────────────────────────────────────────────────────────────
 $form = New-Object System.Windows.Forms.Form
@@ -639,7 +662,7 @@ $tooltip.InitialDelay = 400
 $fileLabel = New-Object System.Windows.Forms.Label
 $fileLabel.Text     = "Image:"
 $fileLabel.AutoSize = $true
-$fileLabel.Location = New-Object System.Drawing.Point($marginX, 18)
+$fileLabel.Location = New-Object System.Drawing.Point($marginX, ($fileRowY + 4))
 
 $pathBox = New-Object System.Windows.Forms.TextBox
 $pathBox.Location = New-Object System.Drawing.Point(60, $fileRowY)
@@ -648,7 +671,7 @@ $pathBox.ReadOnly = $true
 
 $browseBtn = New-Object System.Windows.Forms.Button
 $browseBtn.Text     = "Browse…"
-$browseBtn.Location = New-Object System.Drawing.Point(328, $($fileRowY - 1))
+$browseBtn.Location = New-Object System.Drawing.Point(328, ($fileRowY - 1))
 $browseBtn.Size     = New-Object System.Drawing.Size(80, 25)
 $tooltip.SetToolTip($browseBtn, "Select an image file (jpg, png, bmp, gif, tiff)")
 
@@ -656,7 +679,7 @@ $tooltip.SetToolTip($browseBtn, "Select an image file (jpg, png, bmp, gif, tiff)
 $methodGroup = New-Object System.Windows.Forms.GroupBox
 $methodGroup.Text     = "Method"
 $methodGroup.Location = New-Object System.Drawing.Point($marginX, $methodGrpY)
-$methodGroup.Size     = New-Object System.Drawing.Size($($leftW - $marginX), $methodGrpH)
+$methodGroup.Size     = New-Object System.Drawing.Size($groupW, $methodGrpH)
 
 $methodRadios = [ordered]@{}
 $mx = 10
@@ -666,22 +689,22 @@ foreach ($mKey in $WallpaperMethods.Keys) {
     $rb.Tag      = $mKey
     $rb.AutoSize = $true
     $rb.Location = New-Object System.Drawing.Point($mx, 24)
+    $rb.Checked  = ($mKey -eq $initialMethod)
     $tooltip.SetToolTip($rb, $WallpaperMethods[$mKey].Description)
     $methodGroup.Controls.Add($rb)
     $methodRadios[$mKey] = $rb
     $mx += 130
 }
-$methodRadios["COM"].Checked = $true
 
 # ── Params panel (dynamic, per method) ────────────────────────────────────────
 $paramsGroup = New-Object System.Windows.Forms.GroupBox
 $paramsGroup.Text     = "Options"
 $paramsGroup.Location = New-Object System.Drawing.Point($marginX, $optionsGrpY)
-$paramsGroup.Size     = New-Object System.Drawing.Size($($leftW - $marginX), $optionsGrpH)
+$paramsGroup.Size     = New-Object System.Drawing.Size($groupW, $optionsGrpH)
 
 $paramsScroll = New-Object System.Windows.Forms.Panel
 $paramsScroll.Location   = New-Object System.Drawing.Point(4, 18)
-$paramsScroll.Size       = New-Object System.Drawing.Size($($leftW - $marginX - 8), $($optionsGrpH - 22))
+$paramsScroll.Size       = New-Object System.Drawing.Size(($groupW - 8), ($optionsGrpH - 22))
 $paramsScroll.AutoScroll = $true
 $paramsGroup.Controls.Add($paramsScroll)
 
@@ -700,35 +723,28 @@ $previewBox.SizeMode    = 'Zoom'
 $previewBox.BackColor   = [System.Drawing.Color]::FromArgb(220,220,220)
 $tooltip.SetToolTip($previewBox, "Preview of selected image")
 
-# Small label below preview to clarify it's a 16:9 ratio preview
 $previewLabel = New-Object System.Windows.Forms.Label
 $previewLabel.Text      = "Preview (16:9)"
 $previewLabel.AutoSize  = $true
 $previewLabel.ForeColor = [System.Drawing.Color]::Gray
 $previewLabel.Location  = New-Object System.Drawing.Point($previewX, $previewLabelY)
 
-# ── Background color swatch + label (right side) ─────────────────────────────
-# The swatch is display-only (no Hand cursor, no click handler)
-# The "Change…" button opens the dialog
-
-# Read actual current desktop BG color from Windows
-$currentBgColor = Get-DesktopBgColor
-
+# ── Background color row (right side) ─────────────────────────────────────────
+# The swatch only displays the color; the "Change…" button opens the picker.
 $bgColorLabel = New-Object System.Windows.Forms.Label
 $bgColorLabel.Text     = "Background color:"
 $bgColorLabel.AutoSize = $true
-$bgColorLabel.Location = New-Object System.Drawing.Point($previewX, $($colorRowY + 7))
+$bgColorLabel.Location = New-Object System.Drawing.Point($previewX, ($colorRowY + 7))
 
 $bgColorSwatch = New-Object System.Windows.Forms.Panel
-$bgColorSwatch.Location    = New-Object System.Drawing.Point($($previewX + 120), $colorRowY)
+$bgColorSwatch.Location    = New-Object System.Drawing.Point(($previewX + 120), $colorRowY)
 $bgColorSwatch.Size        = New-Object System.Drawing.Size(28, 28)
 $bgColorSwatch.BorderStyle = 'FixedSingle'
-$bgColorSwatch.BackColor   = $currentBgColor
-# No Cursor = Hand, no Click handler — purely informational display
+$bgColorSwatch.BackColor   = Get-DesktopBgColor
 
 $bgColorBtn = New-Object System.Windows.Forms.Button
 $bgColorBtn.Text     = "Change…"
-$bgColorBtn.Location = New-Object System.Drawing.Point($($previewX + 156), $colorRowY)
+$bgColorBtn.Location = New-Object System.Drawing.Point(($previewX + 156), $colorRowY)
 $bgColorBtn.Size     = New-Object System.Drawing.Size(80, 28)
 $tooltip.SetToolTip($bgColorBtn, "Set the desktop background color (visible when wallpaper doesn't fill the screen)")
 
@@ -741,29 +757,31 @@ $tooltip.SetToolTip($applyBtn, "Apply the wallpaper with the chosen settings")
 
 $exitBtn = New-Object System.Windows.Forms.Button
 $exitBtn.Text     = "Exit"
-$exitBtn.Location = New-Object System.Drawing.Point($($marginX + 110), $btnY)
+$exitBtn.Location = New-Object System.Drawing.Point(($marginX + 110), $btnY)
 $exitBtn.Size     = New-Object System.Drawing.Size(100, 30)
 $tooltip.SetToolTip($exitBtn, "Close without applying")
 
 $infoBtn = New-Object System.Windows.Forms.Button
 $infoBtn.Text     = "i"
 $infoBtn.Font     = New-Object System.Drawing.Font("Georgia", 11, [System.Drawing.FontStyle]::Italic)
-$infoBtn.Location = New-Object System.Drawing.Point($($marginX + 220), $btnY)
+$infoBtn.Location = New-Object System.Drawing.Point(($marginX + 220), $btnY)
 $infoBtn.Size     = New-Object System.Drawing.Size(30, 30)
 $tooltip.SetToolTip($infoBtn, "About the available methods")
 
-# ── Control state store ───────────────────────────────────────────────────────
+# ── Options panel state ───────────────────────────────────────────────────────
+# Controls of the current options panel, keyed by parameter name (rebuilt on method change).
+# Radio parameters store a hashtable choice → RadioButton.
 $controlStore = @{}
 
-# Script-scope color state — reset on each panel rebuild
-$script:CustomColor    = [System.Drawing.Color]::Black
-$script:ColorSwatchCtl = $null
-$script:EnabledWhenJobs = @()
-$script:NamedColorMap    = @{}
-$script:BgColorChanging = $false
+$script:CustomColor     = [System.Drawing.Color]::Black   # color behind the "Custom…" choice
+$script:ColorSwatchCtl  = $null                           # swatch next to the BgColor combo
+$script:BgColorChanging = $false                          # re-entrancy guard for the BgColor combo
 
-# ── Helper: sync both BgColor controls from a System.Drawing.Color ────────────
-# Syncs the swatch in the Options panel AND the main swatch on the right
+function Get-ActiveMethodKey {
+    return ($methodRadios.GetEnumerator() | Where-Object { $_.Value.Checked } | Select-Object -First 1).Key
+}
+
+# Shows a color on the main swatch and on the Options panel swatch
 function Sync-BgColorDisplay {
     param([System.Drawing.Color]$Color)
     $bgColorSwatch.BackColor = $Color
@@ -772,21 +790,57 @@ function Sync-BgColorDisplay {
     }
 }
 
+# Handler of the BgColor combo: "Custom…" opens the color picker, named colors update the swatches
+$onBgColorSelected = {
+    if ($script:BgColorChanging) { return }
+    $combo = $args[0]
+    if ($null -eq $combo.SelectedItem) { return }
+    $sel = $combo.SelectedItem.ToString()
+
+    if ($sel -eq $CustomColorChoice) {
+        # Guard: reverting SelectedIndex below must not reopen the dialog
+        $script:BgColorChanging = $true
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.Color    = $script:CustomColor
+        $cd.FullOpen = $true
+        if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $script:CustomColor = $cd.Color
+            Sync-BgColorDisplay $cd.Color
+        } else {
+            $combo.SelectedIndex = 0
+        }
+        $cd.Dispose()
+        $script:BgColorChanging = $false
+    } elseif ($NamedBgColors.Contains($sel)) {
+        Sync-BgColorDisplay $NamedBgColors[$sel]
+    }
+}
+
+# Adds a parameter caption to the options panel at $Y; returns the Y of the next row
+function Add-ParamLabel {
+    param([string]$Text, [int]$Y)
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text     = "${Text}:"
+    $lbl.AutoSize = $true
+    $lbl.Location = New-Object System.Drawing.Point(10, $Y)
+    $paramsInner.Controls.Add($lbl)
+    return $Y + 22
+}
+
 # ── Build params panel for a given method ─────────────────────────────────────
 function Update-ParamsPanel {
     param([string]$MethodKey)
 
     $paramsInner.Controls.Clear()
     $controlStore.Clear()
-    $script:EnabledWhenJobs = @()   # reset on every panel rebuild
     $script:CustomColor     = [System.Drawing.Color]::Black
     $script:ColorSwatchCtl  = $null
-    $script:NamedColorMap    = @{}
     $script:BgColorChanging = $false
 
     $methodDef = $WallpaperMethods[$MethodKey]
     if (-not $methodDef) { return }
 
+    $enabledWhen = @()   # checkboxes whose Enabled state follows a radio choice
     $y = 6
 
     foreach ($pKey in $methodDef.Params.Keys) {
@@ -795,13 +849,7 @@ function Update-ParamsPanel {
         switch ($pDef.Type) {
 
             "Radio" {
-                $lbl = New-Object System.Windows.Forms.Label
-                $lbl.Text     = $pDef.Label + ":"
-                $lbl.AutoSize = $true
-                $lbl.Location = New-Object System.Drawing.Point(10, $y)
-                $paramsInner.Controls.Add($lbl)
-                $y += 22
-
+                $y = Add-ParamLabel $pDef.Label $y
                 $radioGroup = @{}
                 foreach ($choice in $pDef.Choices) {
                     $rb = New-Object System.Windows.Forms.RadioButton
@@ -815,7 +863,7 @@ function Update-ParamsPanel {
                     $radioGroup[$choice] = $rb
                     $y += 22
                 }
-                $controlStore["$MethodKey.$pKey"] = $radioGroup
+                $controlStore[$pKey] = $radioGroup
             }
 
             "Check" {
@@ -826,37 +874,17 @@ function Update-ParamsPanel {
                 $cb.Location = New-Object System.Drawing.Point(10, $y)
                 $tooltip.SetToolTip($cb, $pDef.Tooltip)
                 $paramsInner.Controls.Add($cb)
-                $controlStore["$MethodKey.$pKey"] = $cb
+                $controlStore[$pKey] = $cb
 
                 if ($pDef.EnabledWhen) {
-                    $depParam = ($pDef.EnabledWhen.GetEnumerator() | Select-Object -First 1)
-                    $depKey   = $depParam.Key
-                    $depVal   = $depParam.Value
-                    $targetCB = $cb
-
-                    $updateEnabled = {
-                        $radioMap = $controlStore["$MethodKey.$depKey"]
-                        if ($radioMap -and $radioMap[$depVal]) {
-                            $targetCB.Enabled = $radioMap[$depVal].Checked
-                        }
-                    }
-                    $script:EnabledWhenJobs += @{
-                        Action   = $updateEnabled
-                        RadioKey = "$MethodKey.$depKey"
-                        DepVal   = $depVal
-                        Target   = $targetCB
-                    }
+                    $dep = $pDef.EnabledWhen.GetEnumerator() | Select-Object -First 1
+                    $enabledWhen += @{ Target = $cb; DepKey = $dep.Key; DepVal = $dep.Value }
                 }
                 $y += 26
             }
 
             "Combo" {
-                $lbl = New-Object System.Windows.Forms.Label
-                $lbl.Text     = $pDef.Label + ":"
-                $lbl.AutoSize = $true
-                $lbl.Location = New-Object System.Drawing.Point(10, $y)
-                $paramsInner.Controls.Add($lbl)
-                $y += 22
+                $y = Add-ParamLabel $pDef.Label $y
 
                 $cb = New-Object System.Windows.Forms.ComboBox
                 $cb.Location      = New-Object System.Drawing.Point(20, $y)
@@ -865,82 +893,32 @@ function Update-ParamsPanel {
                 $tooltip.SetToolTip($cb, $pDef.Tooltip)
 
                 foreach ($c in $pDef.Choices) { [void]$cb.Items.Add($c) }
-
                 if ($pKey -eq "Monitor") {
                     foreach ($m in $monitors) { [void]$cb.Items.Add($m.Name) }
                 }
-
-                $def = $pDef.Default
-                $idx = $cb.Items.IndexOf($def)
-                $cb.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
+                $cb.SelectedIndex = [Math]::Max(0, $cb.Items.IndexOf($pDef.Default))
 
                 if ($pKey -eq "BgColor") {
-                    # Inline swatch — display-only, no cursor, no click
+                    $desktopColor = Get-DesktopBgColor
                     $colorSwatch = New-Object System.Windows.Forms.Panel
-                    $colorSwatch.Location    = New-Object System.Drawing.Point(228, $($y + 2))
+                    $colorSwatch.Location    = New-Object System.Drawing.Point(228, ($y + 2))
                     $colorSwatch.Size        = New-Object System.Drawing.Size(18, 18)
                     $colorSwatch.BorderStyle = 'FixedSingle'
-                    # Initialise swatch to the actual current Windows BG color
-                    $colorSwatch.BackColor   = Get-DesktopBgColor
+                    $colorSwatch.BackColor   = $desktopColor
                     $paramsInner.Controls.Add($colorSwatch)
 
-                    $script:CustomColor    = Get-DesktopBgColor
+                    $script:CustomColor    = $desktopColor
                     $script:ColorSwatchCtl = $colorSwatch
-
-                    # Named-color lookup in script scope so event handler closures can reach it
-                    $script:NamedColorMap = @{
-                        'Black'     = [System.Drawing.Color]::Black
-                        'White'     = [System.Drawing.Color]::White
-                        'Gray'      = [System.Drawing.Color]::Gray
-                        'Dark Gray' = [System.Drawing.Color]::FromArgb(64,64,64)
-                        'Navy'      = [System.Drawing.Color]::Navy
-                        'Dark Green'= [System.Drawing.Color]::DarkGreen
-                        'Maroon'    = [System.Drawing.Color]::Maroon
-                    }
-
-                    # When the combo changes → update BOTH swatches (options panel + main)
-                    # Guard flag prevents re-entrancy: setting SelectedIndex inside the handler
-                    # would retrigger SelectedIndexChanged and reopen the ColorDialog.
-                    $cb.Add_SelectedIndexChanged({
-                        if ($script:BgColorChanging) { return }
-                        $sender = $args[0]
-                        if ($null -eq $sender -or $sender.SelectedIndex -lt 0 -or
-                            $null -eq $sender.SelectedItem) { return }
-                        $sel = $sender.SelectedItem.ToString()
-                        if ([string]::IsNullOrEmpty($sel)) { return }
-
-                        if ($sel -eq 'Custom…') {
-                            $script:BgColorChanging = $true
-                            $cd = New-Object System.Windows.Forms.ColorDialog
-                            $cd.Color    = $script:CustomColor
-                            $cd.FullOpen = $true
-                            if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                                $script:CustomColor = $cd.Color
-                                Sync-BgColorDisplay $cd.Color
-                            } else {
-                                # Revert to first named item without retriggering
-                                $sender.SelectedIndex = 0
-                            }
-                            $cd.Dispose()
-                            $script:BgColorChanging = $false
-                        } elseif ($script:NamedColorMap -and $script:NamedColorMap.ContainsKey($sel)) {
-                            Sync-BgColorDisplay $script:NamedColorMap[$sel]
-                        }
-                    })
+                    $cb.Add_SelectedIndexChanged($onBgColorSelected)
                 }
 
                 $paramsInner.Controls.Add($cb)
-                $controlStore["$MethodKey.$pKey"] = $cb
+                $controlStore[$pKey] = $cb
                 $y += 28
             }
 
             "Text" {
-                $lbl = New-Object System.Windows.Forms.Label
-                $lbl.Text     = $pDef.Label + ":"
-                $lbl.AutoSize = $true
-                $lbl.Location = New-Object System.Drawing.Point(10, $y)
-                $paramsInner.Controls.Add($lbl)
-                $y += 22
+                $y = Add-ParamLabel $pDef.Label $y
 
                 $tb = New-Object System.Windows.Forms.TextBox
                 $tb.Text     = $pDef.Default
@@ -948,23 +926,22 @@ function Update-ParamsPanel {
                 $tb.Size     = New-Object System.Drawing.Size(200, 22)
                 $tooltip.SetToolTip($tb, $pDef.Tooltip)
                 $paramsInner.Controls.Add($tb)
-                $controlStore["$MethodKey.$pKey"] = $tb
+                $controlStore[$pKey] = $tb
                 $y += 28
             }
         }
     }
 
-    # Deferred wire-up for EnabledWhen (all controls are in the store now)
-    foreach ($job in $script:EnabledWhenJobs) {
-        $radioMap = $controlStore[$job.RadioKey]
-        if ($radioMap) {
-            $sb = [scriptblock]$job.Action
-            foreach ($rb in $radioMap.Values) {
-                $capturedSb = $sb
-                $rb.Add_CheckedChanged($capturedSb)
-            }
-            & $sb   # set initial enabled state
-        }
+    # EnabledWhen wiring, once every radio group exists. GetNewClosure keeps $source and
+    # $target bound after this function returns, when the handler actually runs.
+    foreach ($job in $enabledWhen) {
+        $radios = $controlStore[$job.DepKey]
+        if (-not $radios -or -not $radios[$job.DepVal]) { continue }
+        $source = $radios[$job.DepVal]
+        $target = $job.Target
+        $sync   = { $target.Enabled = $source.Checked }.GetNewClosure()
+        foreach ($rb in $radios.Values) { $rb.Add_CheckedChanged($sync) }
+        & $sync
     }
 
     $paramsInner.Height = [Math]::Max($y + 10, $paramsScroll.Height)
@@ -975,77 +952,44 @@ function Update-ParamsPanel {
 function Get-GUIParams {
     param([string]$MethodKey)
 
-    $methodDef = $WallpaperMethods[$MethodKey]
-    $result    = @{}
+    $result = @{}
+    $params = $WallpaperMethods[$MethodKey].Params
+    foreach ($pKey in $params.Keys) {
+        $pDef = $params[$pKey]
+        $ctl  = $controlStore[$pKey]
+        $val  = $pDef.Default
 
-    foreach ($pKey in $methodDef.Params.Keys) {
-        $pDef   = $methodDef.Params[$pKey]
-        $ctlKey = "$MethodKey.$pKey"
-
-        switch ($pDef.Type) {
-            "Radio" {
-                $radioMap = $controlStore[$ctlKey]
-                $selected = $pDef.Default
-                if ($radioMap) {
-                    foreach ($kv in $radioMap.GetEnumerator()) {
-                        if ($kv.Value.Checked) { $selected = $kv.Key; break }
-                    }
+        if ($ctl) {
+            switch ($pDef.Type) {
+                "Radio" {
+                    $checked = $ctl.GetEnumerator() | Where-Object { $_.Value.Checked } | Select-Object -First 1
+                    if ($checked) { $val = $checked.Key }
                 }
-                $result[$pKey] = $selected
-            }
-            "Check" {
-                $ctl = $controlStore[$ctlKey]
-                $result[$pKey] = if ($ctl) { $ctl.Checked } else { [bool]$pDef.Default }
-            }
-            "Combo" {
-                $ctl = $controlStore[$ctlKey]
-                if ($ctl -and $ctl.SelectedItem) {
-                    $val = $ctl.SelectedItem.ToString()
-
-                    if ($pKey -eq "Monitor") {
-                        $lower = $val.ToLower()
-                        if ($lower -eq "current") {
-                            # Resolve to the monitor currently under the mouse
-                            $pt  = [System.Windows.Forms.Cursor]::Position
-                            $val = [System.Windows.Forms.Screen]::FromPoint($pt).DeviceName
-                        } elseif ($lower -notin @("primary","all")) {
-                            if ($lower -match '^\d+$') {
-                                # numeric index — keep as-is
-                            } else {
-                                # named monitor from list → resolve to DeviceName
-                                foreach ($m in $monitors) {
-                                    if ($m.Name -eq $val) { $val = $m.Screen.DeviceName; break }
-                                }
-                            }
+                "Check" { $val = $ctl.Checked }
+                "Combo" {
+                    if ($ctl.SelectedItem) {
+                        $val = $ctl.SelectedItem.ToString()
+                        if ($pKey -eq "Monitor") {
+                            # Monitor entries from the list → device name (\\.\DISPLAYn)
+                            $m = $monitors | Where-Object Name -eq $val | Select-Object -First 1
+                            if ($m) { $val = $m.Screen.DeviceName }
+                        } elseif ($pKey -eq "BgColor" -and $val -eq $CustomColorChoice) {
+                            $val = ConvertTo-CustomColorValue $script:CustomColor
                         }
                     }
-
-                    if ($pKey -eq "BgColor" -and $val -eq 'Custom…') {
-                        $c = $script:CustomColor
-                        $val = "Custom:#$($c.R.ToString('X2'))$($c.G.ToString('X2'))$($c.B.ToString('X2'))"
-                    }
-                    $result[$pKey] = $val
-                } else {
-                    $result[$pKey] = $pDef.Default
                 }
-            }
-            "Text" {
-                $ctl = $controlStore[$ctlKey]
-                $result[$pKey] = if ($ctl) { $ctl.Text } else { $pDef.Default }
+                "Text" { $val = $ctl.Text }
             }
         }
+        $result[$pKey] = $val
     }
     return $result
 }
 
-# ── Wire method radio buttons ─────────────────────────────────────────────────
-foreach ($mKey in $methodRadios.Keys) {
-    $rb = $methodRadios[$mKey]
+# ── Method radio buttons ──────────────────────────────────────────────────────
+foreach ($rb in $methodRadios.Values) {
     $rb.Add_CheckedChanged({
-        $sender = $args[0]
-        if ($sender.Checked) {
-            Update-ParamsPanel -MethodKey $sender.Tag
-        }
+        if ($args[0].Checked) { Update-ParamsPanel -MethodKey $args[0].Tag }
     })
 }
 
@@ -1058,19 +1002,17 @@ $browseBtn.Add_Click({
         $pathBox.Text = $dialog.FileName
         try {
             if ($previewBox.Image) { $previewBox.Image.Dispose(); $previewBox.Image = $null }
-            $previewBox.Image = [System.Drawing.Image]::FromFile($dialog.FileName)
+            # Load from memory so the file is not locked while it is previewed
+            $bytes = [System.IO.File]::ReadAllBytes($dialog.FileName)
+            $previewBox.Image = [System.Drawing.Image]::FromStream((New-Object System.IO.MemoryStream (,$bytes)))
         } catch {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Could not load image preview.",
-                "Warning",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("Could not load image preview.", "Warning", 'OK', 'Warning') | Out-Null
         }
     }
 })
 
 # ── Background color "Change…" button ────────────────────────────────────────
-# Opens a color dialog and updates BOTH the main swatch AND the Options panel swatch
+# Picks a color, shows it on both swatches, selects "Custom…" and applies it right away via COM.
 $bgColorBtn.Add_Click({
     $cd = New-Object System.Windows.Forms.ColorDialog
     $cd.Color    = $bgColorSwatch.BackColor
@@ -1080,29 +1022,20 @@ $bgColorBtn.Add_Click({
         $script:CustomColor = $pickedColor
         Sync-BgColorDisplay $pickedColor
 
-        # Also update the Options-panel combo to "Custom…" if BgColor param exists
-        # Use the guard flag so setting SelectedIndex doesn't reopen the ColorDialog
-        $activeMethod = ($methodRadios.GetEnumerator() |
-                         Where-Object { $_.Value.Checked } |
-                         Select-Object -First 1).Key
-        if ($activeMethod -eq "COM") {
-            $comboCtl = $controlStore["COM.BgColor"]
-            if ($comboCtl) {
-                $customIdx = $comboCtl.Items.IndexOf('Custom…')
-                if ($customIdx -ge 0) {
-                    $script:BgColorChanging = $true
-                    $comboCtl.SelectedIndex = $customIdx
-                    $script:BgColorChanging = $false
-                }
+        # Select "Custom…" in the Options panel without reopening the color dialog
+        $comboCtl = $controlStore["BgColor"]
+        if ($comboCtl) {
+            $customIdx = $comboCtl.Items.IndexOf($CustomColorChoice)
+            if ($customIdx -ge 0) {
+                $script:BgColorChanging = $true
+                $comboCtl.SelectedIndex = $customIdx
+                $script:BgColorChanging = $false
             }
         }
 
-        # Apply the color immediately via COM (best-effort)
-        $r = $pickedColor.R; $g = $pickedColor.G; $b = $pickedColor.B
-        $colorRef = [uint32](($b -shl 16) -bor ($g -shl 8) -bor $r)
         try {
-            [WallpaperCOM]::SetBackgroundColor($colorRef)
-            Write-Log SUCCESS "Background color applied: R=$r G=$g B=$b"
+            [WallpaperCOM]::SetBackgroundColor((ConvertTo-ColorRef $pickedColor))
+            Write-Log SUCCESS "Background color applied: R=$($pickedColor.R) G=$($pickedColor.G) B=$($pickedColor.B)"
         } catch {
             Write-Log WARNING "Could not apply background color immediately (COM unavailable): $($_.Exception.Message)"
         }
@@ -1110,77 +1043,21 @@ $bgColorBtn.Add_Click({
     $cd.Dispose()
 })
 
-# ── Apply button ──────────────────────────────────────────────────────────────
+# ── Apply / Exit / Info buttons ───────────────────────────────────────────────
 $applyBtn.Add_Click({
-    $activeMethod = ($methodRadios.GetEnumerator() |
-                     Where-Object { $_.Value.Checked } |
-                     Select-Object -First 1).Key
+    $activeMethod = Get-ActiveMethodKey
     if (-not $activeMethod) { return }
 
-    $guiParams = Get-GUIParams -MethodKey $activeMethod
-    $ok = Invoke-SetWallpaper -Path $pathBox.Text -MethodKey $activeMethod -Params $guiParams -IsGUI $true
+    $ok = Invoke-SetWallpaper -Path $pathBox.Text -MethodKey $activeMethod -Params (Get-GUIParams -MethodKey $activeMethod)
 
-    if ($ok) {
-        # Refresh swatch to reflect the actual applied BG color
-        $bgColorSwatch.BackColor = Get-DesktopBgColor
-        [System.Windows.Forms.MessageBox]::Show(
-            "Wallpaper applied successfully!",
-            "Success",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        ) | Out-Null
-    } else {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Failed to apply wallpaper.`nCheck the console for details.",
-            "Error",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Error
-        ) | Out-Null
-    }
+    # Refresh swatch to reflect the actual applied BG color
+    if ($ok) { $bgColorSwatch.BackColor = Get-DesktopBgColor }
+    Show-ResultDialog $ok
 })
 
 $exitBtn.Add_Click({ $form.Close() })
 
 $infoBtn.Add_Click({
-    $infoText = @"
-~~ METHOD REFERENCE ~~
-
-
-
-COM :
-
-COM (Component Object Model) is the modern, native Windows Shell interface for managing the desktop wallpaper.
-It is the most feature-rich method available: Per-monitor wallpaper support (set a different image on each screen),
-All position styles: Center, Tile, Stretch, Fit, Fill, Span, Desktop background color control, and Full Windows 10/11 compatibility.
-
-IMPORTANT: COM is the most commonly blocked method in managed environments. Corporate IT policies, school networks,
-and kiosk configurations frequently restrict the Shell COM interface via Group Policy or AppLocker rules. If this method fails, try SPI or Registry instead.
-
-
-
-SPI : 
-
-SPI is the classic Win32 API call that has existed since Windows 95. It sets the wallpaper globally across all monitors using a single system call:
-Simple tile or fullscreen display modes, Optional stretch-to-fill, and Optional span across all monitors (treated as one wide canvas).
-Multi-monitor support is limited: SPI cannot address individual screens and always applies the same image to every monitor.
-The wallpaper style is written to the registry before the SPI call so that the setting persists after reboot.
-
-SPI is deprecated in the sense that Microsoft no longer extends it, but it remains functional on all current Windows versions.
-It is rarely blocked by Group Policy in professional or educational environments, making it your best fallback when COM is unavailable. If COM fails, try this method first.
-
-
-
-REGISTRY : 
-
-This method bypasses all API layers and writes the wallpaper path and style values directly into the Windows registry key:
-HKCU\Control Panel\Desktop. A desktop-refresh system call is then issued to apply the change immediately without requiring a logoff or reboot.
-
-Minimal feature set: fullscreen or tile only. No per-monitor support. No position styles beyond basic fullscreen / tile.
-
-This approach is the most archaic of the three. Use it only as a last resort when both COM and SPI are unavailable.
-It is very rarely blocked, and only in hardened environments with advanced registry protection policies (e.g. write restrictions on HKCU enforced via Group Policy or third-party endpoint security software).
-"@
-
     $infoForm = New-Object System.Windows.Forms.Form
     $infoForm.Text            = "$AppName — Method Reference"
     $infoForm.Size            = New-Object System.Drawing.Size(560, 520)
@@ -1189,32 +1066,24 @@ It is very rarely blocked, and only in hardened environments with advanced regis
     $infoForm.FormBorderStyle = "Sizable"
     $infoForm.MaximizeBox     = $true
     $infoForm.MinimizeBox     = $false
-
-    $infoMargin = 10
-    $tbW = $infoForm.ClientSize.Width  - $infoMargin * 2
-    $tbH = $infoForm.ClientSize.Height - $infoMargin * 2
+    $infoForm.Padding         = New-Object System.Windows.Forms.Padding(10)
 
     $tb = New-Object System.Windows.Forms.RichTextBox
-    $tb.Text          = $infoText
-    $tb.ReadOnly      = $true
-    $tb.BorderStyle   = "None"
-    $tb.ScrollBars    = "Vertical"
-    $tb.WordWrap      = $true
-    $tb.BackColor     = $infoForm.BackColor
-    $tb.Font          = New-Object System.Drawing.Font("Consolas", 9)
-    $tb.Location      = New-Object System.Drawing.Point($infoMargin, $infoMargin)
-    $tb.Size          = New-Object System.Drawing.Size($tbW, $tbH)
-    $tb.Anchor        = ([System.Windows.Forms.AnchorStyles]::Top  -bor `
-                         [System.Windows.Forms.AnchorStyles]::Bottom -bor `
-                         [System.Windows.Forms.AnchorStyles]::Left  -bor `
-                         [System.Windows.Forms.AnchorStyles]::Right)
+    $tb.Text        = $MethodReferenceText
+    $tb.ReadOnly    = $true
+    $tb.BorderStyle = "None"
+    $tb.ScrollBars  = "Vertical"
+    $tb.WordWrap    = $true
+    $tb.BackColor   = $infoForm.BackColor
+    $tb.Font        = New-Object System.Drawing.Font("Consolas", 9)
+    $tb.Dock        = "Fill"
 
     $infoForm.Controls.Add($tb)
     $infoForm.ShowDialog($form) | Out-Null
     $infoForm.Dispose()
 })
 
-# Dispose image on close to avoid resource leak
+# Release the dialog and the preview image on close
 $form.Add_FormClosed({
     $dialog.Dispose()
     if ($previewBox.Image) { $previewBox.Image.Dispose(); $previewBox.Image = $null }
@@ -1229,7 +1098,6 @@ $form.Controls.AddRange(@(
     $applyBtn, $exitBtn, $infoBtn
 ))
 
-# Initial panel render
-Update-ParamsPanel -MethodKey "COM"
+Update-ParamsPanel -MethodKey $initialMethod
 
 $form.ShowDialog() | Out-Null
