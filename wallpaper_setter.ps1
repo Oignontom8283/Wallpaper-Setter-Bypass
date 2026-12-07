@@ -575,45 +575,76 @@ if (-not [string]::IsNullOrWhiteSpace($Path)) {
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$monitors = Get-MonitorList
+$monitors      = Get-MonitorList
+$initialMethod = 'COM'
 
-# ── Dimensions ────────────────────────────────────────────────────────────────
-# Strategy: fixed generous form height; right side has empty space below preview
-# which is fine. Left panel options group fills all available height to buttons.
-$marginX  = 14
-$marginY  = 14
-$gap      = 14
+$MethodReferenceText = @"
+~~ METHOD REFERENCE ~~
 
-# Fixed form client area
+
+
+COM :
+
+COM (Component Object Model) is the modern, native Windows Shell interface for managing the desktop wallpaper.
+It is the most feature-rich method available: Per-monitor wallpaper support (set a different image on each screen),
+All position styles: Center, Tile, Stretch, Fit, Fill, Span, Desktop background color control, and Full Windows 10/11 compatibility.
+
+IMPORTANT: COM is the most commonly blocked method in managed environments. Corporate IT policies, school networks,
+and kiosk configurations frequently restrict the Shell COM interface via Group Policy or AppLocker rules. If this method fails, try SPI or Registry instead.
+
+
+
+SPI :
+
+SPI is the classic Win32 API call that has existed since Windows 95. It sets the wallpaper globally across all monitors using a single system call:
+Simple tile or fullscreen display modes, Optional stretch-to-fill, and Optional span across all monitors (treated as one wide canvas).
+Multi-monitor support is limited: SPI cannot address individual screens and always applies the same image to every monitor.
+The wallpaper style is written to the registry before the SPI call so that the setting persists after reboot.
+
+SPI is deprecated in the sense that Microsoft no longer extends it, but it remains functional on all current Windows versions.
+It is rarely blocked by Group Policy in professional or educational environments, making it your best fallback when COM is unavailable. If COM fails, try this method first.
+
+
+
+REGISTRY :
+
+This method bypasses all API layers and writes the wallpaper path and style values directly into the Windows registry key:
+HKCU\Control Panel\Desktop. A desktop-refresh system call is then issued to apply the change immediately without requiring a logoff or reboot.
+
+Minimal feature set: fullscreen or tile only. No per-monitor support. No position styles beyond basic fullscreen / tile.
+
+This approach is the most archaic of the three. Use it only as a last resort when both COM and SPI are unavailable.
+It is very rarely blocked, and only in hardened environments with advanced registry protection policies (e.g. write restrictions on HKCU enforced via Group Policy or third-party endpoint security software).
+"@
+
+# ── Layout ────────────────────────────────────────────────────────────────────
+# Fixed-size window: options on the left, 16:9 preview and background color on the right.
+$marginX = 14
+$marginY = 14
+$gap     = 14
+
 $formClientW = 880
-$formClientH = 460          # generous height — white space below preview is OK
-
+$formClientH = 460
 $formW = $formClientW + 16  # FixedDialog border ~8px each side
 $formH = $formClientH + 39  # title bar ~30px + border ~9px
 
-# Left panel
-$leftW    = 400
-$previewX = $marginX + $leftW + $gap   # = 428
-
-# 16:9 preview — width fills remaining right space
-$previewW = $formClientW - $previewX - $marginX   # = 438
-$previewH = [int]($previewW * 9 / 16)             # = 246
-$previewY = $marginY
-
-$previewLabelY = $previewY + $previewH + 4
-
-# Color swatch row below preview label
-$colorRowY = $previewLabelY + 20
-
-# Action buttons anchored to bottom of left panel
-$btnY = $formClientH - $marginY - 30    # = 516
-
-# Left panel sub-layout
+# Left panel: file row, method group, options group (stretches down to the buttons), buttons
+$leftW       = 400
+$groupW      = $leftW - $marginX
 $fileRowY    = 14
 $methodGrpY  = 46
 $methodGrpH  = 60
-$optionsGrpY = $methodGrpY + $methodGrpH + 8   # = 114
-$optionsGrpH = $btnY - $optionsGrpY - 10        # fills up to buttons
+$btnY        = $formClientH - $marginY - 30
+$optionsGrpY = $methodGrpY + $methodGrpH + 8
+$optionsGrpH = $btnY - $optionsGrpY - 10
+
+# Right panel: preview fills the remaining width at 16:9, color row below it
+$previewX      = $marginX + $leftW + $gap
+$previewY      = $marginY
+$previewW      = $formClientW - $previewX - $marginX
+$previewH      = [int]($previewW * 9 / 16)
+$previewLabelY = $previewY + $previewH + 4
+$colorRowY     = $previewLabelY + 20
 
 # ── Form ──────────────────────────────────────────────────────────────────────
 $form = New-Object System.Windows.Forms.Form
@@ -631,7 +662,7 @@ $tooltip.InitialDelay = 400
 $fileLabel = New-Object System.Windows.Forms.Label
 $fileLabel.Text     = "Image:"
 $fileLabel.AutoSize = $true
-$fileLabel.Location = New-Object System.Drawing.Point($marginX, 18)
+$fileLabel.Location = New-Object System.Drawing.Point($marginX, ($fileRowY + 4))
 
 $pathBox = New-Object System.Windows.Forms.TextBox
 $pathBox.Location = New-Object System.Drawing.Point(60, $fileRowY)
@@ -640,7 +671,7 @@ $pathBox.ReadOnly = $true
 
 $browseBtn = New-Object System.Windows.Forms.Button
 $browseBtn.Text     = "Browse…"
-$browseBtn.Location = New-Object System.Drawing.Point(328, $($fileRowY - 1))
+$browseBtn.Location = New-Object System.Drawing.Point(328, ($fileRowY - 1))
 $browseBtn.Size     = New-Object System.Drawing.Size(80, 25)
 $tooltip.SetToolTip($browseBtn, "Select an image file (jpg, png, bmp, gif, tiff)")
 
@@ -648,7 +679,7 @@ $tooltip.SetToolTip($browseBtn, "Select an image file (jpg, png, bmp, gif, tiff)
 $methodGroup = New-Object System.Windows.Forms.GroupBox
 $methodGroup.Text     = "Method"
 $methodGroup.Location = New-Object System.Drawing.Point($marginX, $methodGrpY)
-$methodGroup.Size     = New-Object System.Drawing.Size($($leftW - $marginX), $methodGrpH)
+$methodGroup.Size     = New-Object System.Drawing.Size($groupW, $methodGrpH)
 
 $methodRadios = [ordered]@{}
 $mx = 10
@@ -658,22 +689,22 @@ foreach ($mKey in $WallpaperMethods.Keys) {
     $rb.Tag      = $mKey
     $rb.AutoSize = $true
     $rb.Location = New-Object System.Drawing.Point($mx, 24)
+    $rb.Checked  = ($mKey -eq $initialMethod)
     $tooltip.SetToolTip($rb, $WallpaperMethods[$mKey].Description)
     $methodGroup.Controls.Add($rb)
     $methodRadios[$mKey] = $rb
     $mx += 130
 }
-$methodRadios["COM"].Checked = $true
 
 # ── Params panel (dynamic, per method) ────────────────────────────────────────
 $paramsGroup = New-Object System.Windows.Forms.GroupBox
 $paramsGroup.Text     = "Options"
 $paramsGroup.Location = New-Object System.Drawing.Point($marginX, $optionsGrpY)
-$paramsGroup.Size     = New-Object System.Drawing.Size($($leftW - $marginX), $optionsGrpH)
+$paramsGroup.Size     = New-Object System.Drawing.Size($groupW, $optionsGrpH)
 
 $paramsScroll = New-Object System.Windows.Forms.Panel
 $paramsScroll.Location   = New-Object System.Drawing.Point(4, 18)
-$paramsScroll.Size       = New-Object System.Drawing.Size($($leftW - $marginX - 8), $($optionsGrpH - 22))
+$paramsScroll.Size       = New-Object System.Drawing.Size(($groupW - 8), ($optionsGrpH - 22))
 $paramsScroll.AutoScroll = $true
 $paramsGroup.Controls.Add($paramsScroll)
 
@@ -692,35 +723,28 @@ $previewBox.SizeMode    = 'Zoom'
 $previewBox.BackColor   = [System.Drawing.Color]::FromArgb(220,220,220)
 $tooltip.SetToolTip($previewBox, "Preview of selected image")
 
-# Small label below preview to clarify it's a 16:9 ratio preview
 $previewLabel = New-Object System.Windows.Forms.Label
 $previewLabel.Text      = "Preview (16:9)"
 $previewLabel.AutoSize  = $true
 $previewLabel.ForeColor = [System.Drawing.Color]::Gray
 $previewLabel.Location  = New-Object System.Drawing.Point($previewX, $previewLabelY)
 
-# ── Background color swatch + label (right side) ─────────────────────────────
-# The swatch is display-only (no Hand cursor, no click handler)
-# The "Change…" button opens the dialog
-
-# Read actual current desktop BG color from Windows
-$currentBgColor = Get-DesktopBgColor
-
+# ── Background color row (right side) ─────────────────────────────────────────
+# The swatch only displays the color; the "Change…" button opens the picker.
 $bgColorLabel = New-Object System.Windows.Forms.Label
 $bgColorLabel.Text     = "Background color:"
 $bgColorLabel.AutoSize = $true
-$bgColorLabel.Location = New-Object System.Drawing.Point($previewX, $($colorRowY + 7))
+$bgColorLabel.Location = New-Object System.Drawing.Point($previewX, ($colorRowY + 7))
 
 $bgColorSwatch = New-Object System.Windows.Forms.Panel
-$bgColorSwatch.Location    = New-Object System.Drawing.Point($($previewX + 120), $colorRowY)
+$bgColorSwatch.Location    = New-Object System.Drawing.Point(($previewX + 120), $colorRowY)
 $bgColorSwatch.Size        = New-Object System.Drawing.Size(28, 28)
 $bgColorSwatch.BorderStyle = 'FixedSingle'
-$bgColorSwatch.BackColor   = $currentBgColor
-# No Cursor = Hand, no Click handler — purely informational display
+$bgColorSwatch.BackColor   = Get-DesktopBgColor
 
 $bgColorBtn = New-Object System.Windows.Forms.Button
 $bgColorBtn.Text     = "Change…"
-$bgColorBtn.Location = New-Object System.Drawing.Point($($previewX + 156), $colorRowY)
+$bgColorBtn.Location = New-Object System.Drawing.Point(($previewX + 156), $colorRowY)
 $bgColorBtn.Size     = New-Object System.Drawing.Size(80, 28)
 $tooltip.SetToolTip($bgColorBtn, "Set the desktop background color (visible when wallpaper doesn't fill the screen)")
 
@@ -733,28 +757,31 @@ $tooltip.SetToolTip($applyBtn, "Apply the wallpaper with the chosen settings")
 
 $exitBtn = New-Object System.Windows.Forms.Button
 $exitBtn.Text     = "Exit"
-$exitBtn.Location = New-Object System.Drawing.Point($($marginX + 110), $btnY)
+$exitBtn.Location = New-Object System.Drawing.Point(($marginX + 110), $btnY)
 $exitBtn.Size     = New-Object System.Drawing.Size(100, 30)
 $tooltip.SetToolTip($exitBtn, "Close without applying")
 
 $infoBtn = New-Object System.Windows.Forms.Button
 $infoBtn.Text     = "i"
 $infoBtn.Font     = New-Object System.Drawing.Font("Georgia", 11, [System.Drawing.FontStyle]::Italic)
-$infoBtn.Location = New-Object System.Drawing.Point($($marginX + 220), $btnY)
+$infoBtn.Location = New-Object System.Drawing.Point(($marginX + 220), $btnY)
 $infoBtn.Size     = New-Object System.Drawing.Size(30, 30)
 $tooltip.SetToolTip($infoBtn, "About the available methods")
 
-# ── Control state store ───────────────────────────────────────────────────────
+# ── Options panel state ───────────────────────────────────────────────────────
+# Controls of the current options panel, keyed by parameter name (rebuilt on method change).
+# Radio parameters store a hashtable choice → RadioButton.
 $controlStore = @{}
 
-# Script-scope color state — reset on each panel rebuild
-$script:CustomColor    = [System.Drawing.Color]::Black
-$script:ColorSwatchCtl = $null
-$script:EnabledWhenJobs = @()
-$script:BgColorChanging = $false
+$script:CustomColor     = [System.Drawing.Color]::Black   # color behind the "Custom…" choice
+$script:ColorSwatchCtl  = $null                           # swatch next to the BgColor combo
+$script:BgColorChanging = $false                          # re-entrancy guard for the BgColor combo
 
-# ── Helper: sync both BgColor controls from a System.Drawing.Color ────────────
-# Syncs the swatch in the Options panel AND the main swatch on the right
+function Get-ActiveMethodKey {
+    return ($methodRadios.GetEnumerator() | Where-Object { $_.Value.Checked } | Select-Object -First 1).Key
+}
+
+# Shows a color on the main swatch and on the Options panel swatch
 function Sync-BgColorDisplay {
     param([System.Drawing.Color]$Color)
     $bgColorSwatch.BackColor = $Color
@@ -763,13 +790,49 @@ function Sync-BgColorDisplay {
     }
 }
 
+# Handler of the BgColor combo: "Custom…" opens the color picker, named colors update the swatches
+$onBgColorSelected = {
+    if ($script:BgColorChanging) { return }
+    $combo = $args[0]
+    if ($null -eq $combo.SelectedItem) { return }
+    $sel = $combo.SelectedItem.ToString()
+
+    if ($sel -eq $CustomColorChoice) {
+        # Guard: reverting SelectedIndex below must not reopen the dialog
+        $script:BgColorChanging = $true
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.Color    = $script:CustomColor
+        $cd.FullOpen = $true
+        if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $script:CustomColor = $cd.Color
+            Sync-BgColorDisplay $cd.Color
+        } else {
+            $combo.SelectedIndex = 0
+        }
+        $cd.Dispose()
+        $script:BgColorChanging = $false
+    } elseif ($NamedBgColors.Contains($sel)) {
+        Sync-BgColorDisplay $NamedBgColors[$sel]
+    }
+}
+
+# Adds a parameter caption to the options panel at $Y; returns the Y of the next row
+function Add-ParamLabel {
+    param([string]$Text, [int]$Y)
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text     = "${Text}:"
+    $lbl.AutoSize = $true
+    $lbl.Location = New-Object System.Drawing.Point(10, $Y)
+    $paramsInner.Controls.Add($lbl)
+    return $Y + 22
+}
+
 # ── Build params panel for a given method ─────────────────────────────────────
 function Update-ParamsPanel {
     param([string]$MethodKey)
 
     $paramsInner.Controls.Clear()
     $controlStore.Clear()
-    $script:EnabledWhenJobs = @()   # reset on every panel rebuild
     $script:CustomColor     = [System.Drawing.Color]::Black
     $script:ColorSwatchCtl  = $null
     $script:BgColorChanging = $false
@@ -777,6 +840,7 @@ function Update-ParamsPanel {
     $methodDef = $WallpaperMethods[$MethodKey]
     if (-not $methodDef) { return }
 
+    $enabledWhen = @()   # checkboxes whose Enabled state follows a radio choice
     $y = 6
 
     foreach ($pKey in $methodDef.Params.Keys) {
@@ -785,13 +849,7 @@ function Update-ParamsPanel {
         switch ($pDef.Type) {
 
             "Radio" {
-                $lbl = New-Object System.Windows.Forms.Label
-                $lbl.Text     = $pDef.Label + ":"
-                $lbl.AutoSize = $true
-                $lbl.Location = New-Object System.Drawing.Point(10, $y)
-                $paramsInner.Controls.Add($lbl)
-                $y += 22
-
+                $y = Add-ParamLabel $pDef.Label $y
                 $radioGroup = @{}
                 foreach ($choice in $pDef.Choices) {
                     $rb = New-Object System.Windows.Forms.RadioButton
@@ -805,7 +863,7 @@ function Update-ParamsPanel {
                     $radioGroup[$choice] = $rb
                     $y += 22
                 }
-                $controlStore["$MethodKey.$pKey"] = $radioGroup
+                $controlStore[$pKey] = $radioGroup
             }
 
             "Check" {
@@ -816,39 +874,17 @@ function Update-ParamsPanel {
                 $cb.Location = New-Object System.Drawing.Point(10, $y)
                 $tooltip.SetToolTip($cb, $pDef.Tooltip)
                 $paramsInner.Controls.Add($cb)
-                $controlStore["$MethodKey.$pKey"] = $cb
+                $controlStore[$pKey] = $cb
 
                 if ($pDef.EnabledWhen) {
-                    $depParam = ($pDef.EnabledWhen.GetEnumerator() | Select-Object -First 1)
-                    $depKey   = $depParam.Key
-                    $depVal   = $depParam.Value
-                    $targetCB = $cb
-
-                    # GetNewClosure: the handler runs after this function returns,
-                    # when its local variables would otherwise be out of scope.
-                    $updateEnabled = {
-                        $radioMap = $controlStore["$MethodKey.$depKey"]
-                        if ($radioMap -and $radioMap[$depVal]) {
-                            $targetCB.Enabled = $radioMap[$depVal].Checked
-                        }
-                    }.GetNewClosure()
-                    $script:EnabledWhenJobs += @{
-                        Action   = $updateEnabled
-                        RadioKey = "$MethodKey.$depKey"
-                        DepVal   = $depVal
-                        Target   = $targetCB
-                    }
+                    $dep = $pDef.EnabledWhen.GetEnumerator() | Select-Object -First 1
+                    $enabledWhen += @{ Target = $cb; DepKey = $dep.Key; DepVal = $dep.Value }
                 }
                 $y += 26
             }
 
             "Combo" {
-                $lbl = New-Object System.Windows.Forms.Label
-                $lbl.Text     = $pDef.Label + ":"
-                $lbl.AutoSize = $true
-                $lbl.Location = New-Object System.Drawing.Point(10, $y)
-                $paramsInner.Controls.Add($lbl)
-                $y += 22
+                $y = Add-ParamLabel $pDef.Label $y
 
                 $cb = New-Object System.Windows.Forms.ComboBox
                 $cb.Location      = New-Object System.Drawing.Point(20, $y)
@@ -857,71 +893,32 @@ function Update-ParamsPanel {
                 $tooltip.SetToolTip($cb, $pDef.Tooltip)
 
                 foreach ($c in $pDef.Choices) { [void]$cb.Items.Add($c) }
-
                 if ($pKey -eq "Monitor") {
                     foreach ($m in $monitors) { [void]$cb.Items.Add($m.Name) }
                 }
-
-                $def = $pDef.Default
-                $idx = $cb.Items.IndexOf($def)
-                $cb.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
+                $cb.SelectedIndex = [Math]::Max(0, $cb.Items.IndexOf($pDef.Default))
 
                 if ($pKey -eq "BgColor") {
-                    # Inline swatch — display-only, no cursor, no click
+                    $desktopColor = Get-DesktopBgColor
                     $colorSwatch = New-Object System.Windows.Forms.Panel
-                    $colorSwatch.Location    = New-Object System.Drawing.Point(228, $($y + 2))
+                    $colorSwatch.Location    = New-Object System.Drawing.Point(228, ($y + 2))
                     $colorSwatch.Size        = New-Object System.Drawing.Size(18, 18)
                     $colorSwatch.BorderStyle = 'FixedSingle'
-                    # Initialise swatch to the actual current Windows BG color
-                    $colorSwatch.BackColor   = Get-DesktopBgColor
+                    $colorSwatch.BackColor   = $desktopColor
                     $paramsInner.Controls.Add($colorSwatch)
 
-                    $script:CustomColor    = Get-DesktopBgColor
+                    $script:CustomColor    = $desktopColor
                     $script:ColorSwatchCtl = $colorSwatch
-
-                    # When the combo changes → update BOTH swatches (options panel + main)
-                    # Guard flag prevents re-entrancy: setting SelectedIndex inside the handler
-                    # would retrigger SelectedIndexChanged and reopen the ColorDialog.
-                    $cb.Add_SelectedIndexChanged({
-                        if ($script:BgColorChanging) { return }
-                        $sender = $args[0]
-                        if ($null -eq $sender -or $sender.SelectedIndex -lt 0 -or
-                            $null -eq $sender.SelectedItem) { return }
-                        $sel = $sender.SelectedItem.ToString()
-                        if ([string]::IsNullOrEmpty($sel)) { return }
-
-                        if ($sel -eq $CustomColorChoice) {
-                            $script:BgColorChanging = $true
-                            $cd = New-Object System.Windows.Forms.ColorDialog
-                            $cd.Color    = $script:CustomColor
-                            $cd.FullOpen = $true
-                            if ($cd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                                $script:CustomColor = $cd.Color
-                                Sync-BgColorDisplay $cd.Color
-                            } else {
-                                # Revert to first named item without retriggering
-                                $sender.SelectedIndex = 0
-                            }
-                            $cd.Dispose()
-                            $script:BgColorChanging = $false
-                        } elseif ($NamedBgColors.Contains($sel)) {
-                            Sync-BgColorDisplay $NamedBgColors[$sel]
-                        }
-                    })
+                    $cb.Add_SelectedIndexChanged($onBgColorSelected)
                 }
 
                 $paramsInner.Controls.Add($cb)
-                $controlStore["$MethodKey.$pKey"] = $cb
+                $controlStore[$pKey] = $cb
                 $y += 28
             }
 
             "Text" {
-                $lbl = New-Object System.Windows.Forms.Label
-                $lbl.Text     = $pDef.Label + ":"
-                $lbl.AutoSize = $true
-                $lbl.Location = New-Object System.Drawing.Point(10, $y)
-                $paramsInner.Controls.Add($lbl)
-                $y += 22
+                $y = Add-ParamLabel $pDef.Label $y
 
                 $tb = New-Object System.Windows.Forms.TextBox
                 $tb.Text     = $pDef.Default
@@ -929,23 +926,22 @@ function Update-ParamsPanel {
                 $tb.Size     = New-Object System.Drawing.Size(200, 22)
                 $tooltip.SetToolTip($tb, $pDef.Tooltip)
                 $paramsInner.Controls.Add($tb)
-                $controlStore["$MethodKey.$pKey"] = $tb
+                $controlStore[$pKey] = $tb
                 $y += 28
             }
         }
     }
 
-    # Deferred wire-up for EnabledWhen (all controls are in the store now)
-    foreach ($job in $script:EnabledWhenJobs) {
-        $radioMap = $controlStore[$job.RadioKey]
-        if ($radioMap) {
-            $sb = [scriptblock]$job.Action
-            foreach ($rb in $radioMap.Values) {
-                $capturedSb = $sb
-                $rb.Add_CheckedChanged($capturedSb)
-            }
-            & $sb   # set initial enabled state
-        }
+    # EnabledWhen wiring, once every radio group exists. GetNewClosure keeps $source and
+    # $target bound after this function returns, when the handler actually runs.
+    foreach ($job in $enabledWhen) {
+        $radios = $controlStore[$job.DepKey]
+        if (-not $radios -or -not $radios[$job.DepVal]) { continue }
+        $source = $radios[$job.DepVal]
+        $target = $job.Target
+        $sync   = { $target.Enabled = $source.Checked }.GetNewClosure()
+        foreach ($rb in $radios.Values) { $rb.Add_CheckedChanged($sync) }
+        & $sync
     }
 
     $paramsInner.Height = [Math]::Max($y + 10, $paramsScroll.Height)
@@ -956,76 +952,44 @@ function Update-ParamsPanel {
 function Get-GUIParams {
     param([string]$MethodKey)
 
-    $methodDef = $WallpaperMethods[$MethodKey]
-    $result    = @{}
+    $result = @{}
+    $params = $WallpaperMethods[$MethodKey].Params
+    foreach ($pKey in $params.Keys) {
+        $pDef = $params[$pKey]
+        $ctl  = $controlStore[$pKey]
+        $val  = $pDef.Default
 
-    foreach ($pKey in $methodDef.Params.Keys) {
-        $pDef   = $methodDef.Params[$pKey]
-        $ctlKey = "$MethodKey.$pKey"
-
-        switch ($pDef.Type) {
-            "Radio" {
-                $radioMap = $controlStore[$ctlKey]
-                $selected = $pDef.Default
-                if ($radioMap) {
-                    foreach ($kv in $radioMap.GetEnumerator()) {
-                        if ($kv.Value.Checked) { $selected = $kv.Key; break }
-                    }
+        if ($ctl) {
+            switch ($pDef.Type) {
+                "Radio" {
+                    $checked = $ctl.GetEnumerator() | Where-Object { $_.Value.Checked } | Select-Object -First 1
+                    if ($checked) { $val = $checked.Key }
                 }
-                $result[$pKey] = $selected
-            }
-            "Check" {
-                $ctl = $controlStore[$ctlKey]
-                $result[$pKey] = if ($ctl) { $ctl.Checked } else { [bool]$pDef.Default }
-            }
-            "Combo" {
-                $ctl = $controlStore[$ctlKey]
-                if ($ctl -and $ctl.SelectedItem) {
-                    $val = $ctl.SelectedItem.ToString()
-
-                    if ($pKey -eq "Monitor") {
-                        $lower = $val.ToLower()
-                        if ($lower -eq "current") {
-                            # Resolve to the monitor currently under the mouse
-                            $pt  = [System.Windows.Forms.Cursor]::Position
-                            $val = [System.Windows.Forms.Screen]::FromPoint($pt).DeviceName
-                        } elseif ($lower -notin @("primary","all")) {
-                            if ($lower -match '^\d+$') {
-                                # numeric index — keep as-is
-                            } else {
-                                # named monitor from list → resolve to DeviceName
-                                foreach ($m in $monitors) {
-                                    if ($m.Name -eq $val) { $val = $m.Screen.DeviceName; break }
-                                }
-                            }
+                "Check" { $val = $ctl.Checked }
+                "Combo" {
+                    if ($ctl.SelectedItem) {
+                        $val = $ctl.SelectedItem.ToString()
+                        if ($pKey -eq "Monitor") {
+                            # Monitor entries from the list → device name (\\.\DISPLAYn)
+                            $m = $monitors | Where-Object Name -eq $val | Select-Object -First 1
+                            if ($m) { $val = $m.Screen.DeviceName }
+                        } elseif ($pKey -eq "BgColor" -and $val -eq $CustomColorChoice) {
+                            $val = ConvertTo-CustomColorValue $script:CustomColor
                         }
                     }
-
-                    if ($pKey -eq "BgColor" -and $val -eq $CustomColorChoice) {
-                        $val = ConvertTo-CustomColorValue $script:CustomColor
-                    }
-                    $result[$pKey] = $val
-                } else {
-                    $result[$pKey] = $pDef.Default
                 }
-            }
-            "Text" {
-                $ctl = $controlStore[$ctlKey]
-                $result[$pKey] = if ($ctl) { $ctl.Text } else { $pDef.Default }
+                "Text" { $val = $ctl.Text }
             }
         }
+        $result[$pKey] = $val
     }
     return $result
 }
 
-# ── Wire method radio buttons ─────────────────────────────────────────────────
-foreach ($mKey in $methodRadios.Keys) {
-    $rb = $methodRadios[$mKey]
+# ── Method radio buttons ──────────────────────────────────────────────────────
+foreach ($rb in $methodRadios.Values) {
     $rb.Add_CheckedChanged({
-        $sender = $args[0]
-        if ($sender.Checked) {
-            Update-ParamsPanel -MethodKey $sender.Tag
-        }
+        if ($args[0].Checked) { Update-ParamsPanel -MethodKey $args[0].Tag }
     })
 }
 
@@ -1040,17 +1004,13 @@ $browseBtn.Add_Click({
             if ($previewBox.Image) { $previewBox.Image.Dispose(); $previewBox.Image = $null }
             $previewBox.Image = [System.Drawing.Image]::FromFile($dialog.FileName)
         } catch {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Could not load image preview.",
-                "Warning",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("Could not load image preview.", "Warning", 'OK', 'Warning') | Out-Null
         }
     }
 })
 
 # ── Background color "Change…" button ────────────────────────────────────────
-# Opens a color dialog and updates BOTH the main swatch AND the Options panel swatch
+# Picks a color, shows it on both swatches, selects "Custom…" and applies it right away via COM.
 $bgColorBtn.Add_Click({
     $cd = New-Object System.Windows.Forms.ColorDialog
     $cd.Color    = $bgColorSwatch.BackColor
@@ -1060,24 +1020,17 @@ $bgColorBtn.Add_Click({
         $script:CustomColor = $pickedColor
         Sync-BgColorDisplay $pickedColor
 
-        # Also update the Options-panel combo to "Custom…" if BgColor param exists
-        # Use the guard flag so setting SelectedIndex doesn't reopen the ColorDialog
-        $activeMethod = ($methodRadios.GetEnumerator() |
-                         Where-Object { $_.Value.Checked } |
-                         Select-Object -First 1).Key
-        if ($activeMethod -eq "COM") {
-            $comboCtl = $controlStore["COM.BgColor"]
-            if ($comboCtl) {
-                $customIdx = $comboCtl.Items.IndexOf($CustomColorChoice)
-                if ($customIdx -ge 0) {
-                    $script:BgColorChanging = $true
-                    $comboCtl.SelectedIndex = $customIdx
-                    $script:BgColorChanging = $false
-                }
+        # Select "Custom…" in the Options panel without reopening the color dialog
+        $comboCtl = $controlStore["BgColor"]
+        if ($comboCtl) {
+            $customIdx = $comboCtl.Items.IndexOf($CustomColorChoice)
+            if ($customIdx -ge 0) {
+                $script:BgColorChanging = $true
+                $comboCtl.SelectedIndex = $customIdx
+                $script:BgColorChanging = $false
             }
         }
 
-        # Apply the color immediately via COM (best-effort)
         try {
             [WallpaperCOM]::SetBackgroundColor((ConvertTo-ColorRef $pickedColor))
             Write-Log SUCCESS "Background color applied: R=$($pickedColor.R) G=$($pickedColor.G) B=$($pickedColor.B)"
@@ -1088,15 +1041,12 @@ $bgColorBtn.Add_Click({
     $cd.Dispose()
 })
 
-# ── Apply button ──────────────────────────────────────────────────────────────
+# ── Apply / Exit / Info buttons ───────────────────────────────────────────────
 $applyBtn.Add_Click({
-    $activeMethod = ($methodRadios.GetEnumerator() |
-                     Where-Object { $_.Value.Checked } |
-                     Select-Object -First 1).Key
+    $activeMethod = Get-ActiveMethodKey
     if (-not $activeMethod) { return }
 
-    $guiParams = Get-GUIParams -MethodKey $activeMethod
-    $ok = Invoke-SetWallpaper -Path $pathBox.Text -MethodKey $activeMethod -Params $guiParams
+    $ok = Invoke-SetWallpaper -Path $pathBox.Text -MethodKey $activeMethod -Params (Get-GUIParams -MethodKey $activeMethod)
 
     # Refresh swatch to reflect the actual applied BG color
     if ($ok) { $bgColorSwatch.BackColor = Get-DesktopBgColor }
@@ -1106,45 +1056,6 @@ $applyBtn.Add_Click({
 $exitBtn.Add_Click({ $form.Close() })
 
 $infoBtn.Add_Click({
-    $infoText = @"
-~~ METHOD REFERENCE ~~
-
-
-
-COM :
-
-COM (Component Object Model) is the modern, native Windows Shell interface for managing the desktop wallpaper.
-It is the most feature-rich method available: Per-monitor wallpaper support (set a different image on each screen),
-All position styles: Center, Tile, Stretch, Fit, Fill, Span, Desktop background color control, and Full Windows 10/11 compatibility.
-
-IMPORTANT: COM is the most commonly blocked method in managed environments. Corporate IT policies, school networks,
-and kiosk configurations frequently restrict the Shell COM interface via Group Policy or AppLocker rules. If this method fails, try SPI or Registry instead.
-
-
-
-SPI : 
-
-SPI is the classic Win32 API call that has existed since Windows 95. It sets the wallpaper globally across all monitors using a single system call:
-Simple tile or fullscreen display modes, Optional stretch-to-fill, and Optional span across all monitors (treated as one wide canvas).
-Multi-monitor support is limited: SPI cannot address individual screens and always applies the same image to every monitor.
-The wallpaper style is written to the registry before the SPI call so that the setting persists after reboot.
-
-SPI is deprecated in the sense that Microsoft no longer extends it, but it remains functional on all current Windows versions.
-It is rarely blocked by Group Policy in professional or educational environments, making it your best fallback when COM is unavailable. If COM fails, try this method first.
-
-
-
-REGISTRY : 
-
-This method bypasses all API layers and writes the wallpaper path and style values directly into the Windows registry key:
-HKCU\Control Panel\Desktop. A desktop-refresh system call is then issued to apply the change immediately without requiring a logoff or reboot.
-
-Minimal feature set: fullscreen or tile only. No per-monitor support. No position styles beyond basic fullscreen / tile.
-
-This approach is the most archaic of the three. Use it only as a last resort when both COM and SPI are unavailable.
-It is very rarely blocked, and only in hardened environments with advanced registry protection policies (e.g. write restrictions on HKCU enforced via Group Policy or third-party endpoint security software).
-"@
-
     $infoForm = New-Object System.Windows.Forms.Form
     $infoForm.Text            = "$AppName — Method Reference"
     $infoForm.Size            = New-Object System.Drawing.Size(560, 520)
@@ -1153,32 +1064,24 @@ It is very rarely blocked, and only in hardened environments with advanced regis
     $infoForm.FormBorderStyle = "Sizable"
     $infoForm.MaximizeBox     = $true
     $infoForm.MinimizeBox     = $false
-
-    $infoMargin = 10
-    $tbW = $infoForm.ClientSize.Width  - $infoMargin * 2
-    $tbH = $infoForm.ClientSize.Height - $infoMargin * 2
+    $infoForm.Padding         = New-Object System.Windows.Forms.Padding(10)
 
     $tb = New-Object System.Windows.Forms.RichTextBox
-    $tb.Text          = $infoText
-    $tb.ReadOnly      = $true
-    $tb.BorderStyle   = "None"
-    $tb.ScrollBars    = "Vertical"
-    $tb.WordWrap      = $true
-    $tb.BackColor     = $infoForm.BackColor
-    $tb.Font          = New-Object System.Drawing.Font("Consolas", 9)
-    $tb.Location      = New-Object System.Drawing.Point($infoMargin, $infoMargin)
-    $tb.Size          = New-Object System.Drawing.Size($tbW, $tbH)
-    $tb.Anchor        = ([System.Windows.Forms.AnchorStyles]::Top  -bor `
-                         [System.Windows.Forms.AnchorStyles]::Bottom -bor `
-                         [System.Windows.Forms.AnchorStyles]::Left  -bor `
-                         [System.Windows.Forms.AnchorStyles]::Right)
+    $tb.Text        = $MethodReferenceText
+    $tb.ReadOnly    = $true
+    $tb.BorderStyle = "None"
+    $tb.ScrollBars  = "Vertical"
+    $tb.WordWrap    = $true
+    $tb.BackColor   = $infoForm.BackColor
+    $tb.Font        = New-Object System.Drawing.Font("Consolas", 9)
+    $tb.Dock        = "Fill"
 
     $infoForm.Controls.Add($tb)
     $infoForm.ShowDialog($form) | Out-Null
     $infoForm.Dispose()
 })
 
-# Dispose image on close to avoid resource leak
+# Release the dialog and the preview image on close
 $form.Add_FormClosed({
     $dialog.Dispose()
     if ($previewBox.Image) { $previewBox.Image.Dispose(); $previewBox.Image = $null }
@@ -1193,7 +1096,6 @@ $form.Controls.AddRange(@(
     $applyBtn, $exitBtn, $infoBtn
 ))
 
-# Initial panel render
-Update-ParamsPanel -MethodKey "COM"
+Update-ParamsPanel -MethodKey $initialMethod
 
 $form.ShowDialog() | Out-Null
