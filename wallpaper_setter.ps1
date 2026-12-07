@@ -236,6 +236,16 @@ function Resolve-TargetScreen {
     }
 }
 
+function Show-ResultDialog {
+    param([bool]$Success)
+    if ($Success) {
+        $text, $title, $icon = "Wallpaper applied successfully!", "Success", 'Information'
+    } else {
+        $text, $title, $icon = "Failed to apply wallpaper.`nCheck the console for details.", "Error", 'Error'
+    }
+    [System.Windows.Forms.MessageBox]::Show($text, $title, 'OK', $icon) | Out-Null
+}
+
 # ── Background colors ─────────────────────────────────────────────────────────
 # Named colors offered by -BgColor and the GUI; any other color is passed as "Custom:#RRGGBB".
 $NamedBgColors = [ordered]@{
@@ -505,7 +515,7 @@ METHOD-SPECIFIC OPTIONS
   COM   (default, per-monitor)
     -Monitor <value>    primary (default) | all | current | 0 | 1 | 2 …
     -Position <value>   Center | Tile | Stretch | Fit | Fill (default) | Span
-    -BgColor <value>    Black (default) | White | Gray | Dark Gray | Navy | Dark Green | Maroon
+    -BgColor <value>    $($NamedBgColors.Keys -join ' | ') | Custom:#RRGGBB   (default: Black)
 
   SPI   (global, classic Win32)
     -DisplayMode        fullscreen (default) | tile
@@ -545,41 +555,17 @@ if (-not [string]::IsNullOrWhiteSpace($Path)) {
         exit 1
     }
 
+    # Each method parameter reads the script parameter named by its CLIName
     $cliParams = @{}
     foreach ($pKey in $methodDef.Params.Keys) {
-        $pDef  = $methodDef.Params[$pKey]
-        $cliName = $pDef.CLIName
-        $val   = $null
-
-        switch ($cliName) {
-            "Monitor"     { $val = $Monitor }
-            "Position"    { $val = $Position }
-            "BgColor"     { $val = $BgColor }
-            "DisplayMode" { $val = $DisplayMode }
-            "Stretch"     { $val = $Stretch.IsPresent }
-            "Spanned"     { $val = $Spanned.IsPresent }
-            default       { $val = $pDef.Default }
-        }
+        $pDef = $methodDef.Params[$pKey]
+        $val  = Get-Variable -Name $pDef.CLIName -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        if ($val -is [switch]) { $val = $val.IsPresent }
         $cliParams[$pKey] = if ($null -ne $val) { $val } else { $pDef.Default }
     }
 
     $ok = Invoke-SetWallpaper -Path $Path -MethodKey $Method -Params $cliParams
-
-    if ($ok) {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Wallpaper applied successfully!",
-            "Success",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        ) | Out-Null
-    } else {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Failed to apply wallpaper. Check the console for details.",
-            "Error",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Error
-        ) | Out-Null
-    }
+    Show-ResultDialog $ok
     exit
 }
 
@@ -1112,23 +1098,9 @@ $applyBtn.Add_Click({
     $guiParams = Get-GUIParams -MethodKey $activeMethod
     $ok = Invoke-SetWallpaper -Path $pathBox.Text -MethodKey $activeMethod -Params $guiParams
 
-    if ($ok) {
-        # Refresh swatch to reflect the actual applied BG color
-        $bgColorSwatch.BackColor = Get-DesktopBgColor
-        [System.Windows.Forms.MessageBox]::Show(
-            "Wallpaper applied successfully!",
-            "Success",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        ) | Out-Null
-    } else {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Failed to apply wallpaper.`nCheck the console for details.",
-            "Error",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Error
-        ) | Out-Null
-    }
+    # Refresh swatch to reflect the actual applied BG color
+    if ($ok) { $bgColorSwatch.BackColor = Get-DesktopBgColor }
+    Show-ResultDialog $ok
 })
 
 $exitBtn.Add_Click({ $form.Close() })
