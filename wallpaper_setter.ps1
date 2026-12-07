@@ -1002,7 +1002,9 @@ $browseBtn.Add_Click({
         $pathBox.Text = $dialog.FileName
         try {
             if ($previewBox.Image) { $previewBox.Image.Dispose(); $previewBox.Image = $null }
-            $previewBox.Image = [System.Drawing.Image]::FromFile($dialog.FileName)
+            # Load from memory so the file is not locked while it is previewed
+            $bytes = [System.IO.File]::ReadAllBytes($dialog.FileName)
+            $previewBox.Image = [System.Drawing.Image]::FromStream((New-Object System.IO.MemoryStream (,$bytes)))
         } catch {
             [System.Windows.Forms.MessageBox]::Show("Could not load image preview.", "Warning", 'OK', 'Warning') | Out-Null
         }
