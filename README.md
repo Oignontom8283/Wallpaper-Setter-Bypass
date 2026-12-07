@@ -74,7 +74,7 @@ This opens a window where you can:
 
 | Option | Values | Description |
 |---|---|---|
-| Monitor | `current`, `primary`, `all`, numeric index | Target monitor. `current` = monitor under the cursor |
+| Monitor | `current`, `primary`, `all`, or a screen from the list | Target monitor. `current` = monitor under the cursor. Screens are listed with their model name when available |
 | Position | `Center`, `Tile`, `Stretch`, `Fit`, `Fill`, `Span` | Display style |
 | Background color | `Black`, `White`, `Gray`, `Dark Gray`, `Navy`, `Dark Green`, `Maroon`, `Custom…` | Color shown behind the image |
 
@@ -112,7 +112,7 @@ This opens a window where you can:
 |---|---|
 | `-Monitor <value>` | `primary` (default), `all`, `current`, or numeric index (`0`, `1`, `2`…) |
 | `-Position <value>` | `Center`, `Tile`, `Stretch`, `Fit`, `Fill` (default), `Span` |
-| `-BgColor <value>` | `Black` (default), `White`, `Gray`, `Dark Gray`, `Navy`, `Dark Green`, `Maroon` |
+| `-BgColor <value>` | `Black` (default), `White`, `Gray`, `Dark Gray`, `Navy`, `Dark Green`, `Maroon`, or any color as `Custom:#RRGGBB` |
 
 #### SPI options
 
@@ -128,9 +128,11 @@ This opens a window where you can:
 |---|---|
 | `-DisplayMode <mode>` | `fullscreen` (default) or `tile` |
 
+The script exits with code `0` when the wallpaper is applied and `1` when it fails, so it can be used in other scripts.
+
 #### Examples
 
-Apply on the current monitor (COM, Fill):
+Apply on the primary monitor (COM, Fill, default options):
 ```powershell
 .\wallpaper_setter.ps1 -Path "C:\images\wallpaper.jpg"
 ```
@@ -143,6 +145,11 @@ Apply on the primary monitor with Fit position:
 Apply on monitor 1 with a navy background:
 ```powershell
 .\wallpaper_setter.ps1 -Path "C:\images\wallpaper.jpg" -Method COM -Monitor 1 -BgColor Navy
+```
+
+Apply with a custom background color, centered:
+```powershell
+.\wallpaper_setter.ps1 -Path "C:\images\wallpaper.jpg" -Position Center -BgColor "Custom:#1E90FF"
 ```
 
 Span across all monitors:
@@ -178,7 +185,7 @@ WSB bypasses the standard Windows Settings GUI by directly modifying wallpaper c
 
 **SPI method** — Uses the classic Win32 `SystemParametersInfo` call (`SPI_SETDESKWALLPAPER`). First writes the desired style to the registry (`HKCU\Control Panel\Desktop`), then triggers the update via the API. Global application only — all monitors receive the same image. Rarely blocked, making it the best fallback when COM is unavailable.
 
-**Registry method** — Writes `Wallpaper`, `WallpaperStyle`, and `TileWallpaper` values directly into `HKCU\Control Panel\Desktop`, then forces a desktop refresh. Limited feature set (fullscreen or tile only, no per-monitor support). Use as a last resort.
+**Registry method** — Writes `Wallpaper`, `WallpaperStyle`, and `TileWallpaper` values directly into `HKCU\Control Panel\Desktop`, then forces a desktop refresh. Limited feature set (fullscreen or tile only, no per-monitor support). Use as a last resort. If the refresh is blocked, the new wallpaper appears at the next sign-in.
 
 In all cases, the change is applied immediately — no restart or logoff required.
 
@@ -208,7 +215,7 @@ Background color is a COM-exclusive feature. It is not available with SPI or Reg
 
 ### Preview not loading?
 
-The preview may fail to load for unsupported formats or corrupted files. You can still apply the wallpaper by entering the file path manually.
+The preview may fail to load for unsupported formats or corrupted files. You can still click `Apply`: the image is checked again when it is applied, and an error is shown if it cannot be used.
 
 ## Notes
 

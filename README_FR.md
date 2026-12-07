@@ -74,7 +74,7 @@ Cela ouvre une fenêtre où vous pouvez :
 
 | Option | Valeurs | Description |
 |---|---|---|
-| Monitor | `current`, `primary`, `all`, index numérique | Moniteur cible. `current` = moniteur sous le curseur |
+| Monitor | `current`, `primary`, `all`, ou un écran de la liste | Moniteur cible. `current` = moniteur sous le curseur. Les écrans sont listés avec leur nom de modèle quand il est disponible |
 | Position | `Center`, `Tile`, `Stretch`, `Fit`, `Fill`, `Span` | Style d'affichage |
 | Background color | `Black`, `White`, `Gray`, `Dark Gray`, `Navy`, `Dark Green`, `Maroon`, `Custom…` | Couleur affichée derrière l'image |
 
@@ -112,7 +112,7 @@ Cela ouvre une fenêtre où vous pouvez :
 |---|---|
 | `-Monitor <valeur>` | `primary` (défaut), `all`, `current`, ou index numérique (`0`, `1`, `2`…) |
 | `-Position <valeur>` | `Center`, `Tile`, `Stretch`, `Fit`, `Fill` (défaut), `Span` |
-| `-BgColor <valeur>` | `Black` (défaut), `White`, `Gray`, `Dark Gray`, `Navy`, `Dark Green`, `Maroon` |
+| `-BgColor <valeur>` | `Black` (défaut), `White`, `Gray`, `Dark Gray`, `Navy`, `Dark Green`, `Maroon`, ou n'importe quelle couleur au format `Custom:#RRGGBB` |
 
 #### Options SPI
 
@@ -128,9 +128,11 @@ Cela ouvre une fenêtre où vous pouvez :
 |---|---|
 | `-DisplayMode <mode>` | `fullscreen` (défaut) ou `tile` |
 
+Le script se termine avec le code `0` quand le fond d'écran est appliqué et `1` en cas d'échec, ce qui permet de l'utiliser dans d'autres scripts.
+
 #### Exemples
 
-Appliquer sur le moniteur courant (COM, Fill) :
+Appliquer sur le moniteur principal (COM, Fill, options par défaut) :
 ```powershell
 .\wallpaper_setter.ps1 -Path "C:\images\fond.jpg"
 ```
@@ -143,6 +145,11 @@ Appliquer sur le moniteur principal avec position Fit :
 Appliquer sur le moniteur 1 avec fond bleu marine :
 ```powershell
 .\wallpaper_setter.ps1 -Path "C:\images\fond.jpg" -Method COM -Monitor 1 -BgColor Navy
+```
+
+Appliquer centré avec une couleur de fond personnalisée :
+```powershell
+.\wallpaper_setter.ps1 -Path "C:\imagesond.jpg" -Position Center -BgColor "Custom:#1E90FF"
 ```
 
 Étendre sur tous les moniteurs (Span) :
@@ -178,7 +185,7 @@ WSB contourne l'interface graphique Windows standard en modifiant directement la
 
 **Méthode SPI** — Utilise l'appel Win32 `SystemParametersInfo` (action `SPI_SETDESKWALLPAPER`). Écrit d'abord le style souhaité dans le registre (`HKCU\Control Panel\Desktop`), puis déclenche la mise à jour via l'API. Application globale uniquement (tous les moniteurs reçoivent la même image). Rarement bloquée, c'est le meilleur repli quand COM est indisponible.
 
-**Méthode Registry** — Écrit directement les valeurs `Wallpaper`, `WallpaperStyle` et `TileWallpaper` dans `HKCU\Control Panel\Desktop`, puis force l'actualisation du bureau. Fonctionnalités limitées (fullscreen ou tile uniquement, pas de support par moniteur). À utiliser en dernier recours.
+**Méthode Registry** — Écrit directement les valeurs `Wallpaper`, `WallpaperStyle` et `TileWallpaper` dans `HKCU\Control Panel\Desktop`, puis force l'actualisation du bureau. Fonctionnalités limitées (fullscreen ou tile uniquement, pas de support par moniteur). À utiliser en dernier recours. Si l'actualisation est bloquée, le nouveau fond d'écran apparaît à la prochaine ouverture de session.
 
 Dans tous les cas, l'actualisation est immédiate — aucun redémarrage ni déconnexion n'est nécessaire.
 
@@ -208,7 +215,7 @@ La couleur d'arrière-plan est une fonctionnalité exclusive à la méthode COM.
 
 **L'aperçu ne se charge pas ?**
 
-L'aperçu peut ne pas se charger pour les formats non supportés ou les fichiers corrompus. Vous pouvez toujours appliquer le fond d'écran en saisissant le chemin manuellement.
+L'aperçu peut ne pas se charger pour les formats non supportés ou les fichiers corrompus. Vous pouvez quand même cliquer sur `Apply` : l'image est vérifiée à nouveau au moment de l'application, et une erreur s'affiche si elle est inutilisable.
 
 ## Notes
 
