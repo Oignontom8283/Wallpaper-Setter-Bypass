@@ -566,7 +566,7 @@ if (-not [string]::IsNullOrWhiteSpace($Path)) {
 
     $ok = Invoke-SetWallpaper -Path $Path -MethodKey $Method -Params $cliParams
     Show-ResultDialog $ok
-    exit
+    exit ([int](-not $ok))
 }
 
 # ==============================================================================
